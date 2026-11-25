@@ -214,8 +214,15 @@ Move* generate_moves(const Position& pos, Move* moveList, Bitboard target, Color
         while (bb)
         {
             Square   from = pop_lsb(bb);
-            Bitboard b    = Attacks::attacks_bb(Pt, from, pos.pieces()) & target;
-            b &= Attacks::line_bb(ksq, from);
+            Bitboard b;
+            if constexpr (Pt == QUEEN)
+                b = file_of(from) == file_of(ksq) || rank_of(from) == rank_of(ksq)
+                    ? Attacks::attacks_bb(ROOK, from, pos.pieces())
+                    : Attacks::attacks_bb(BISHOP, from, pos.pieces());
+            else
+                b = Attacks::attacks_bb(Pt, from, pos.pieces());
+
+            b &= target & Attacks::line_bb(ksq, from);
 
             moveList = splat_moves(moveList, from, b);
         }
