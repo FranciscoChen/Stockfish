@@ -35,6 +35,7 @@
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
 #include "numa.h"
+#include "policy256.h"
 #include "position.h"
 #include "score.h"
 #include "syzygy/tbprobe.h"
@@ -396,6 +397,7 @@ class Worker {
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
 
     // Used by NNUE
+    Policy256                     policy;
     Eval::NNUE::AccumulatorStack  accumulatorStack;
     Eval::NNUE::AccumulatorCaches refreshTable;
 
