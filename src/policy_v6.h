@@ -4,6 +4,7 @@
 #include <array>
 
 #include "movegen.h"
+#include "nnue/material_stack.h"
 #include <vector>
 #include "position.h"
 #include <fstream>
@@ -53,6 +54,8 @@ class PolicyV6 {
         std::vector<i8> weights, output;
         std::vector<i16> bias, phase;
         int inputScale = 0, outputScale = 0;
+        bool stacked = false, routedBias = false;
+        std::array<u16, 384> biasIndex{};
     };
     struct Frame {
         std::array<Piece, 64>                board{};
@@ -140,7 +143,9 @@ class PolicyV6 {
             std::array<unsigned char, 16> header{};
             file.read(reinterpret_cast<char*>(header.data()), header.size());
             constexpr char magic[] = "SFPOLI6";
-            if (!file || !std::equal(header.begin(), header.begin() + 8, magic))
+            constexpr char stackedMagic[] = "SFPOL6S";
+            loaded.stacked = std::equal(header.begin(), header.begin() + 8, stackedMagic);
+            if (!file || (!loaded.stacked && !std::equal(header.begin(), header.begin() + 8, magic)))
                 return false;
             auto scale = [&](int offset) {
                 unsigned n = header[offset] + 256U * header[offset + 1];
@@ -165,10 +170,30 @@ class PolicyV6 {
                     values[i] = i16(v < 32768 ? v : v - 65536);
                 }
             };
+            int biasCount = 4;
+            if (loaded.stacked)
+            {
+                auto read16 = [&]() {
+                    unsigned char b[2]{};
+                    file.read(reinterpret_cast<char*>(b), 2);
+                    return int(b[0]) + 256 * b[1];
+                };
+                biasCount = read16();
+                if (biasCount < 1 || biasCount > 388)
+                    return false;
+                for (unsigned i = 0; i < loaded.biasIndex.size(); ++i)
+                {
+                    int idx = read16();
+                    if (!file || idx >= biasCount)
+                        return false;
+                    loaded.biasIndex[i] = u16(idx);
+                    loaded.routedBias |= idx != int((i % 192) / 48);
+                }
+            }
             bytes(loaded.weights, 12300 * half);
             shorts(loaded.bias, half);
-            bytes(loaded.output, MoveRows * 256);
-            shorts(loaded.phase, 4 * MoveRows);
+            bytes(loaded.output, (loaded.stacked ? 4 : 1) * MoveRows * 256);
+            shorts(loaded.phase, biasCount * MoveRows);
             if (!file || file.peek() != std::char_traits<char>::eof())
                 return false;
         }
@@ -277,11 +302,19 @@ class PolicyV6 {
             for (int j = 0; j < half; ++j)
                 hidden[c * half + j] = i16(std::clamp(current.sums[us ^ c][j], 0, net.inputScale));
         const int phase = (pieces - 1) / 8;
+        const i8* head = net.output.data() + (net.stacked ? phase * MoveRows * 256 : 0);
+        int bias = phase;
+        if (net.routedBias)
+        {
+            const int material = Eval::NNUE::material_stack_index(pos, pieces);
+            bias = net.biasIndex[material + 192 * !pos.pieces(ROOK, QUEEN)];
+        }
+        const i16* offsets = net.phase.data() + bias * MoveRows;
         const float divisor = float(net.inputScale * net.outputScale);
         for (int i = 0; i < n; ++i)
         {
             int row = move_row(int(moves[i].from_sq()) ^ flip, int(moves[i].to_sq()) ^ flip, moves[i]);
-            const i8* weights = net.output.data() + row * 256;
+            const i8* weights = head + row * 256;
             int sum = 0;
 #if defined(USE_AVX2)
             __m256i totals = _mm256_setzero_si256();
@@ -299,7 +332,7 @@ class PolicyV6 {
             for (int j = 0; j < 256; ++j)
                 sum += hidden[j] * weights[j];
 #endif
-            logits[i] = sum / divisor + net.phase[phase * MoveRows + row] / 1024.0f;
+            logits[i] = sum / divisor + offsets[row] / 1024.0f;
         }
     }
 };

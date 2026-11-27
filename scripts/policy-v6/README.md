@@ -4,8 +4,8 @@ The engine reads `policy-v6.policy` beside its executable. The UCI option
 `PolicyFile` accepts another export. Set it to `<empty>` for policy-off.
 Use a new filename or restart the process when replacing weights.
 
-The shared king-relative input has 12,300 features and 128 units per
-perspective. The output has 1,858 rows of 256 signed bytes plus one
+The original single-head format uses a shared king-relative input with 12,300 features
+and 128 units per perspective. The output has 1,858 rows of 256 signed bytes plus one
 16-bit bias per move in each of four material buckets. Coordinates, rights
 and EP are oriented separately for each king. Queen promotions reuse their
 ordinary destination row. Each distinct underpromotion has its own row.
@@ -19,7 +19,40 @@ at least six plies remaining. The worker caches raw logits and updates
 accumulators from the previous policy-scored board. Depth reductions use
 master's normal search rules.
 
-## Training
+## Material-specialized policy
+
+The experimental default is the plain four-head export (`src/policy-v6.policy`,
+SHA-256 prefix `912186d3ca20`), chosen for its gate-6 search screen. Both formats
+share the same input features, accumulator and move numbering. Each group of
+eight pieces selects a contiguous 1,858 × 256 int8 head. The search gate and
+shortlist are identical to the original pilot. Each candidate takes one dot
+product with the selected head.
+
+The calibrated export also selects a move-bias table per scored position.
+It uses the evaluation network's SFNNv20 raw material key and the SFNNv19
+distinction for positions without queens or rooks. Each material class with
+at least 1,024 training positions gets its own table. The remaining classes
+use their eight-piece band's table. The calibration shrinks each move's
+correction toward the coarser estimate with a weight of 64 observations.
+
+To reproduce the exports from the completed first-pass teacher corpus, use
+the same Python environment and PYTHONPATH as the pilot.
+
+    python material_stacks.py --teacher /path/to/frozen-6257.policy \
+      --corpus /path/to/distill-first --out /path/to/stacks
+
+The exporter writes `four-heads.policy` (zero bias), `coarse-bias.policy`
+(four calibrated tables), `material-bias.policy` (frequency-gated tables)
+and `report.json`. Only the training split supplies offsets. The selection
+split picks the lowest teacher KL divergence for the imitation comparison. Blind results are reported
+separately. To compare exports, use the UCI option `PolicyFile`.
+
+The stacked format uses an eight-byte `SFPOL6S\0` magic, two uint32 scales,
+a uint16 bias table count and a 384-entry uint16 bias index. Little-endian
+input rows, input biases, four move matrices and int16 bias tables follow.
+The input accumulator remains shared across all material classes.
+
+## Original pilot training
 
 The trainer reuses the hybrid training checkout's V5 row preparation,
 legal-move labels and teacher reader. Set PYTHONPATH to its policy directory.
@@ -51,7 +84,7 @@ en passant, both colors and successive positions.
 
 ## Continuous training
 
-On the training host the enabled user unit v6-continuous resumes a separate
+When enabled on the training host, the user unit v6-continuous resumes a separate
 training run from the epoch-six export, initially with fresh optimizer state.
 It streams recent test91 games, deduplicates positions against the pilot,
 holdout and stream ledger, and applies the existing opening-Q and next-ply
