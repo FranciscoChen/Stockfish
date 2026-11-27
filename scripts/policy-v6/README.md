@@ -48,3 +48,24 @@ means at least one prediction is tied for the highest target probability.
 `check-scores.cpp` consumes them using the engine's scorer and verifies
 quantization and incremental parity. Fixtures cover promotions, castling,
 en passant, both colors and successive positions.
+
+## Continuous training
+
+On the training host the enabled user unit v6-continuous resumes a separate
+training run from the epoch-six export, initially with fresh optimizer state.
+It streams recent test91 games, deduplicates positions against the pilot,
+holdout and stream ledger, and applies the existing opening-Q and next-ply
+quality filters to later search distributions. Early positions require a
+book label. Game-reached low-material samples require complete local Syzygy
+labels. The learner validates each roughly 1,024-position batch against all
+2,000 fixed holdout rows. Promotion requires cross-entropy improvement of
+at least 0.002, top-1 and top-3 within 0.2 percentage points of the incumbent
+or better, and no material bucket with at least 100 examples losing more
+than 0.05 cross-entropy. These are validation champions, pending match tests.
+
+The SQLite transaction couples the cursor and FEN ledger to the optimizer,
+candidate and promotion records. The initial champion and eight latest
+promotions are retained. The active validation champion is exported under
+~/v6-policy/continuous/champion.policy. Training promotions do not update
+the bundled default. Inspect the live log on the trainer with
+`journalctl --user -u v6-continuous -f`.

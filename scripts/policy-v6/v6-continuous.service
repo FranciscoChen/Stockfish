@@ -1,0 +1,18 @@
+[Unit]
+Description=V6 policy training and champion screening
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/v6-policy
+Environment=PYTHONPATH=%h/chessil-network-training/Stockfish-policy-search/policy
+Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=%h/chessil-network-training/venv/bin/python -u continuous.py --work continuous --teacher teacher.policy --seed run/best.policy --holdout %h/chessil-network-training/Stockfish-policy-search/policy/training/newnetwork-v5-256 --pilot-db %h/chessil-network-training/Stockfish-policy-search/policy/data/newnetwork/samples-v5.sqlite
+Nice=17
+CPUQuota=70%
+MemoryMax=900M
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
