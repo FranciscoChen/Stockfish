@@ -198,6 +198,7 @@ void Search::Worker::ensure_network_replicated() {
 }
 
 void Search::Worker::start_searching() {
+    policyMinDepth = int(options["PolicyMinDepth"]);
     if (!policy.begin_search(std::string(options["PolicyFile"])))
     {
         sync_cout << "info string ERROR: Invalid V6 PolicyFile" << sync_endl;
@@ -1141,8 +1142,8 @@ moves_loop:  // When in check, search starts here
 
     value = bestValue;
 
-    if (!rootNode && depth >= 6 && (PvNode || cutNode) && !ss->inCheck && !excludedMove && !seekMate
-        && !is_decisive(beta) && policy.available())
+    if (!rootNode && depth >= policyMinDepth && (PvNode || cutNode) && !ss->inCheck
+        && !excludedMove && !seekMate && !is_decisive(beta) && policy.available())
         mp.use_policy(policy, nodes.load(std::memory_order_relaxed));
 
     int moveCount = 0;

@@ -107,6 +107,7 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
         search_clear();
         return std::nullopt;
     }));
+    options.add("PolicyMinDepth", Option(6, 5, 32));
 
     options.add("Skill Level", Option(20, 0, 20));
 

@@ -380,6 +380,7 @@ class Worker {
     RootMoves rootMoves;
     Depth     rootDepth;
     bool      seekMate = false;
+    u8        policyMinDepth = 6;
 
     PVMoves lastIterationIdxPV;
 
