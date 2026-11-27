@@ -102,6 +102,12 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "MultiPV", Option(1, 1, MAX_MOVES));
 
+    const auto policyFile = (binaryDirectory / "policy-v6.policy").u8string();
+    options.add("PolicyFile", Option(policyFile.c_str(), [this](const Option&) {
+        search_clear();
+        return std::nullopt;
+    }));
+
     options.add("Skill Level", Option(20, 0, 20));
 
     options.add("Move Overhead", Option(10, 0, 5000));
