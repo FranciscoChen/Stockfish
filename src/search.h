@@ -35,6 +35,7 @@
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
 #include "numa.h"
+#include "policy_v6.h"
 #include "position.h"
 #include "score.h"
 #include "syzygy/tbprobe.h"
@@ -394,6 +395,8 @@ class Worker {
     ThreadPool&                                              threads;
     TranspositionTable&                                      tt;
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
+
+    PolicyV6 policy;
 
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;

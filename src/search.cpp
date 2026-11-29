@@ -197,6 +197,7 @@ void Search::Worker::ensure_network_replicated() {
 }
 
 void Search::Worker::start_searching() {
+    policy.begin_search();
 
     accumulatorStack.reset();
 
@@ -697,6 +698,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    policy.clear_cache();
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
@@ -1133,6 +1135,10 @@ moves_loop:  // When in check, search starts here
                   &sharedHistory, ss->ply);
 
     value = bestValue;
+
+    if (!rootNode && depth >= 7 && (PvNode || cutNode) && !ss->inCheck && !excludedMove && !seekMate
+        && !is_decisive(beta) && policy.available())
+        mp.use_policy(policy, nodes.load(std::memory_order_relaxed));
 
     int moveCount = 0;
 
