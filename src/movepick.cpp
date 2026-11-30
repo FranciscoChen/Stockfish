@@ -18,14 +18,37 @@
 
 #include "movepick.h"
 
+#include <algorithm>
 #include <cassert>
 #include <limits>
 
 #include "bitboard.h"
 #include "misc.h"
+#include "policy_v6.h"
 #include "position.h"
 
+// Fishtest disables embedding the evaluation net and supplies it separately.
+// The fixed policy is part of the executable and must still be embedded.
+#if !defined(_MSC_VER) && !defined(__wasm__)
+    #define INCBIN_SILENCE_BITCODE_WARNING
+    #define INCBIN_PREFIX Stockfish
+    #include "incbin/incbin.h"
+INCBIN(Stockfish::i8, EmbeddedPolicy, "policy-a22cf794384a.policy");
+#endif
+
 namespace Stockfish {
+
+const i8* PolicyV6::embedded_weights() {
+#if !defined(_MSC_VER) && !defined(__wasm__)
+    // The namespace prefix also makes the symbol unique in each universal slice.
+    return INCBIN_CONCATENATE(Stockfish, EmbeddedPolicySize) == FileSize
+           ? INCBIN_CONCATENATE(Stockfish, EmbeddedPolicyData)
+           : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
 
 enum Stages : i8 {
     TT,
@@ -273,12 +296,49 @@ Move MovePicker::select(Pred filter) {
     return Move::none();
 }
 
+namespace {
+constexpr int GoodQuietThreshold = -14000;
+}
+
+void MovePicker::rank_quiets() {
+    constexpr int Limit = PolicyV6::ShortlistSize;
+    ExtMove*      slots[Limit];
+    ExtMove       candidates[Limit];
+    float         logits[Limit];
+    int           count = 0;
+    for (ExtMove* it = cur; it != endCur && count < Limit; ++it)
+    {
+        if (it->value <= GoodQuietThreshold)
+            break;
+        if (*it == ttMove || it->type_of() != NORMAL)
+            continue;
+        if (count && slots[0]->value - it->value > 2048)
+            break;
+        slots[count]        = it;
+        candidates[count++] = *it;
+    }
+    if (count < 2 || !policy->score(pos, candidates, count, logits, policyNodes))
+        return;
+
+    const float maximum = *std::max_element(logits, logits + count);
+    float       priority[Limit];
+    for (int i = 0; i < count; ++i)
+        priority[i] = candidates[i].value + 1024 * std::clamp(logits[i] - maximum, -2.0f, 0.0f);
+
+    for (int i = 0; i < std::min(count, 3); ++i)
+    {
+        const int best = int(std::max_element(priority + i, priority + count) - priority);
+        std::rotate(priority + i, priority + best, priority + best + 1);
+        std::rotate(candidates + i, candidates + best, candidates + best + 1);
+    }
+    for (int i = 0; i < count; ++i)
+        *slots[i] = candidates[i];
+}
+
 // This is the most important method of the MovePicker class. We emit one
 // new legal move on every call until there are no more moves left,
 // picking the move with the highest score from a list of generated moves.
 Move MovePicker::next_move() {
-
-    constexpr int goodQuietThreshold = -14000;
 dispatch:
     switch (stage)
     {
@@ -318,13 +378,15 @@ dispatch:
             endCur = generate_and_score<QUIETS>();
 
             partial_insertion_sort(cur, endCur, -3560 * depth);
+            if (policy)
+                rank_quiets();
 
             stage = GOOD_QUIET;
             [[fallthrough]];
 
         case GOOD_QUIET :
             if (Move move = select([&]() {
-                    if (cur->value > goodQuietThreshold)
+                    if (cur->value > GoodQuietThreshold)
                         return true;
                     *endBadMoves++ = *cur;
                     return false;
