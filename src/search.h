@@ -35,6 +35,7 @@
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
 #include "numa.h"
+#include "policy_v6.h"
 #include "position.h"
 #include "score.h"
 #include "syzygy/tbprobe.h"
@@ -399,6 +400,8 @@ class Worker {
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;
     Eval::NNUE::AccumulatorCaches refreshTable;
+
+    PolicyV6 policy;
 
     friend class Stockfish::ThreadPool;
     friend class SearchManager;
