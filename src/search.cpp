@@ -1,3 +1,4 @@
+#include <cstdlib>
 /*
   Stockfish, a UCI chess playing engine derived from Glaurung 2.1
   Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS file)
@@ -197,6 +198,8 @@ void Search::Worker::ensure_network_replicated() {
 }
 
 void Search::Worker::start_searching() {
+    if (!policy.begin_search())
+        std::abort();
 
     accumulatorStack.reset();
 
@@ -700,6 +703,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    policy.clear_cache();
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
@@ -1140,6 +1144,10 @@ moves_loop:  // When in check, search starts here
                   &sharedHistory, ss->ply);
 
     value = bestValue;
+
+    if (!rootNode && depth >= 5 && (PvNode || cutNode) && !ss->inCheck && !excludedMove && !seekMate
+        && !is_decisive(beta) && policy.available())
+        mp.use_policy(policy, nodes.load(std::memory_order_relaxed));
 
     int moveCount = 0;
 
