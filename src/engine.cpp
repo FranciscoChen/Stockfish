@@ -102,6 +102,14 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
     options.add(  //
       "MultiPV", Option(1, 1, MAX_MOVES));
 
+    options.add("PolicyFile", Option("<embedded-v7>", [this](const Option&) {
+        search_clear();
+        return std::nullopt;
+    }));
+    options.add("PolicyMinDepth", Option(5, 4, 32));
+    options.add("PolicyLazy", Option(true));
+    options.add("PolicyOrderWeight", Option(1024, 0, 2048));
+
     options.add("Skill Level", Option(20, 0, 20));
 
     options.add("Move Overhead", Option(10, 0, 5000));
