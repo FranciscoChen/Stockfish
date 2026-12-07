@@ -18,11 +18,13 @@
 
 #include "movepick.h"
 
+#include <algorithm>
 #include <cassert>
 #include <limits>
 
 #include "bitboard.h"
 #include "misc.h"
+#include "policy_v7.h"
 #include "position.h"
 
 namespace Stockfish {
@@ -32,6 +34,7 @@ enum Stages : i8 {
     INIT_FIRST_STAGE,
 
     GOOD_CAPTURE,
+    RANK_REMAINING_QUIETS,
     GOOD_QUIET,
     BAD_MOVES,
 
@@ -43,6 +46,8 @@ enum Stages : i8 {
 };
 
 namespace {
+
+constexpr int GoodQuietThreshold = -14000;
 
 #ifdef USE_AVX512
 // Sorts up to 16 moves.
@@ -273,12 +278,52 @@ Move MovePicker::select(Pred filter) {
     return Move::none();
 }
 
+void MovePicker::rank_quiets() {
+    constexpr int Limit = PolicyV7::ShortlistSize;
+    ExtMove*      slots[Limit];
+    ExtMove       candidates[Limit];
+    float         logits[Limit];
+    int           count = 0;
+    for (ExtMove* it = cur; it != endCur && count < Limit; ++it)
+    {
+        if (it->value <= GoodQuietThreshold)
+            break;
+        if (*it == ttMove || it->type_of() != NORMAL)
+            continue;
+        if (count && slots[0]->value - it->value > 2048)
+            break;
+        slots[count]        = it;
+        candidates[count++] = *it;
+    }
+    if (count < 2 || !policy->score(pos, candidates, count, logits, policyNodes))
+        return;
+
+    const float maximum = *std::max_element(logits, logits + count);
+    float       mean    = 0;
+    for (int i = 0; i < count; ++i)
+        mean += logits[i];
+    mean /= count;
+    const float margin = maximum - mean;
+    const float weight = orderWeight * std::min(margin, 1.0f);
+    float       priority[Limit];
+    for (int i = 0; i < count; ++i)
+        priority[i] = candidates[i].value + weight * std::clamp(logits[i] - maximum, -2.0f, 0.0f);
+
+    // Promote the best three and preserve the history order of the rest.
+    for (int i = 0; i < std::min(count, 3); ++i)
+    {
+        const int best = int(std::max_element(priority + i, priority + count) - priority);
+        std::rotate(priority + i, priority + best, priority + best + 1);
+        std::rotate(candidates + i, candidates + best, candidates + best + 1);
+    }
+    for (int i = 0; i < count; ++i)
+        *slots[i] = candidates[i];
+}
+
 // This is the most important method of the MovePicker class. We emit one
 // new legal move on every call until there are no more moves left,
 // picking the move with the highest score from a list of generated moves.
 Move MovePicker::next_move() {
-
-    constexpr int goodQuietThreshold = -14000;
 dispatch:
     switch (stage)
     {
@@ -300,6 +345,12 @@ dispatch:
         stage = first_stage;
         goto dispatch;
 
+    case RANK_REMAINING_QUIETS :
+        if (endCur - cur >= 2)
+            rank_quiets();
+        stage = GOOD_QUIET;
+        goto dispatch;
+
     case GOOD_CAPTURE :
         if (Move move = select([&]() {
                 if (pos.see_ge(*cur, -cur->value / 18))
@@ -318,13 +369,26 @@ dispatch:
             endCur = generate_and_score<QUIETS>();
 
             partial_insertion_sort(cur, endCur, -3560 * depth);
+            if (policy && lazyPolicy)
+            {
+                // Try the first history quiet before scoring the remaining shortlist.
+                if (cur != endCur && *cur == ttMove)
+                    ++cur;
+                if (cur != endCur && cur->value > GoodQuietThreshold)
+                {
+                    stage = RANK_REMAINING_QUIETS;
+                    return *cur++;
+                }
+            }
+            else if (policy)
+                rank_quiets();
 
             stage = GOOD_QUIET;
             [[fallthrough]];
 
         case GOOD_QUIET :
             if (Move move = select([&]() {
-                    if (cur->value > goodQuietThreshold)
+                    if (cur->value > GoodQuietThreshold)
                         return true;
                     *endBadMoves++ = *cur;
                     return false;
@@ -355,7 +419,7 @@ dispatch:
 
 void MovePicker::skip_quiet_moves() {
     skipQuiets = true;
-    if (stage == BAD_MOVES || stage == GOOD_QUIET)
+    if (stage == BAD_MOVES || stage == GOOD_QUIET || stage == RANK_REMAINING_QUIETS)
         endCur = endBadMoves = endBadCaptures;  // discards current-stage and bad quiet moves
 }
 

@@ -35,6 +35,7 @@
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
 #include "numa.h"
+#include "policy_v7.h"
 #include "position.h"
 #include "score.h"
 #include "syzygy/tbprobe.h"
@@ -368,7 +369,7 @@ class Worker {
 
     TimePoint elapsed() const;
 
-    Value evaluate(const Position&);
+    Value evaluate(const Position&, u8* policyFeatures = nullptr);
 
     LimitsType limits;
 
@@ -395,6 +396,11 @@ class Worker {
     ThreadPool&                                              threads;
     TranspositionTable&                                      tt;
     const LazyNumaReplicatedSystemWide<Eval::NNUE::Network>& network;
+
+    PolicyV7 policy;
+    int      policyOrderWeight;
+    int      policyMinDepth;
+    bool     policyLazy;
 
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;
