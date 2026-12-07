@@ -102,6 +102,7 @@ class Engine {
     // utility functions
 
     void trace_eval() const;
+    void write_policy_features(std::istream&, std::ostream&, const std::string&, bool fine);
 
     const OptionsMap& get_options() const;
     OptionsMap&       get_options();

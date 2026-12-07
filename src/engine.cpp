@@ -22,6 +22,7 @@
 #include <cassert>
 #include <filesystem>
 #include <iosfwd>
+#include <iomanip>
 #include <memory>
 #include <ostream>
 #include <sstream>
@@ -101,6 +102,14 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 
     options.add(  //
       "MultiPV", Option(1, 1, MAX_MOVES));
+
+    options.add("PolicyFile", Option("<embedded-v7>", [this](const Option&) {
+        search_clear();
+        return std::nullopt;
+    }));
+    options.add("PolicyMinDepth", Option(5, 4, 32));
+    options.add("PolicyLazy", Option(true));
+    options.add("PolicyOrderWeight", Option(1024, 0, 2048));
 
     options.add("Skill Level", Option(20, 0, 20));
 
@@ -307,6 +316,76 @@ void Engine::trace_eval() const {
     verify_network();
 
     sync_cout << "\n" << Eval::trace(*p, *network) << sync_endl;
+}
+
+// Offline feature stream. Use the same network path and move encoding as search.
+void Engine::write_policy_features(std::istream& in, std::ostream& out, const std::string& teacherFile,
+                                   bool fine) {
+    wait_for_search_finished();
+    verify_network();
+    auto stack = std::make_unique<NN::AccumulatorStack>();
+    auto cache = std::make_unique<NN::AccumulatorCaches>(*network);
+    auto board = std::make_unique<Position>();
+    auto teacher = std::make_unique<PolicyV6>();
+    const u64 trunk = network->policy_trunk_id();
+    if (!teacher->begin_search(teacherFile, trunk) || (!teacherFile.empty() && !teacher->available()))
+    {
+        out << "invalid teacher" << std::endl;
+        return;
+    }
+    out << "trunk " << trunk << std::endl;
+    const int shift = Eval::NNUE::MaterialBandShift + !fine;
+    std::string fen;
+    while (std::getline(in, fen) && fen != "end")
+    {
+        if (board->set(fen, options["UCI_Chess960"]))
+        {
+            out << "invalid" << std::endl;
+            continue;
+        }
+        stack->reset();
+        u8 local[128];
+        u8* features = teacher->shared_eval() ? teacher->capture_eval(board->key()) : local;
+        network->evaluate(*board, *stack, *cache, features);
+        constexpr char hex[] = "0123456789abcdef";
+        out << PolicyV6::shared_bucket(*board, shift) << ' ';
+        for (int i = 0; i < 128; ++i)
+        {
+            const u8 value = features[PolicyV6::activation_index(i)];
+            out << hex[value >> 4] << hex[value & 15];
+        }
+        const MoveList<ALL> legal(*board);
+        auto writeMove = [&](Move move) {
+            out << ' ' << UCIEngine::move(move, board->is_chess960()) << '='
+                << PolicyV6::oriented_row(*board, move);
+        };
+        if (teacher->available())
+        {
+            for (const Move* start = legal.begin(); start != legal.end();)
+            {
+                ExtMove batch[PolicyV6::ShortlistSize];
+                float logits[PolicyV6::ShortlistSize];
+                const int count = std::min(int(legal.end() - start), PolicyV6::ShortlistSize);
+                for (int j = 0; j < count; ++j)
+                    batch[j] = start[j];
+                if (count == 1)
+                    batch[1] = batch[0];
+                if (!teacher->score(*board, batch, std::max(count, 2), logits,
+                                    u64{1} << 48))
+                    std::abort();
+                for (int j = 0; j < count; ++j)
+                {
+                    writeMove(start[j]);
+                    out << ':' << std::setprecision(9) << logits[j];
+                }
+                start += count;
+            }
+        }
+        else
+            for (Move move : legal)
+                writeMove(move);
+        out << std::endl;
+    }
 }
 
 const OptionsMap& Engine::get_options() const { return options; }

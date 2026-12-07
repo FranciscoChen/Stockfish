@@ -155,6 +155,12 @@ void UCIEngine::loop() {
             sync_cout << engine.visualize() << sync_endl;
         else if (token == "eval")
             engine.trace_eval();
+        else if (token == "policyfeatures" || token == "policyfeatures8")
+        {
+            std::string teacher;
+            std::getline(is >> std::ws, teacher);
+            engine.write_policy_features(std::cin, std::cout, teacher, token == "policyfeatures8");
+        }
         else if (token == "compiler")
             sync_cout << compiler_info() << sync_endl;
         else if (token == "export_net")

@@ -198,6 +198,14 @@ void Search::Worker::ensure_network_replicated() {
 }
 
 void Search::Worker::start_searching() {
+    policyOrderWeight = int(options["PolicyOrderWeight"]);
+    policyMinDepth = int(options["PolicyMinDepth"]);
+    policyLazy = bool(options["PolicyLazy"]);
+    if (!policy.begin_search(std::string(options["PolicyFile"]), network[numaAccessToken].policy_trunk_id()))
+    {
+        sync_cout << "info string ERROR: Invalid policy file or incompatible evaluation network" << sync_endl;
+        std::exit(EXIT_FAILURE);
+    }
 
     accumulatorStack.reset();
 
@@ -698,6 +706,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    policy.clear_cache();
     mainHistory.fill(-5);
     captureHistory.fill(-742);
 
@@ -831,6 +840,12 @@ Value Search::Worker::search(
     // Step 5. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
 
+    auto staticEvaluation = [&] {
+        const bool saveFeatures = policy.shared_eval() && !rootNode && depth >= policyMinDepth
+                          && (PvNode || cutNode) && !seekMate && !is_decisive(beta);
+        return evaluate(pos, saveFeatures ? policy.capture_eval(posKey) : nullptr);
+    };
+
     // Skip early pruning when in check
     if (ss->inCheck)
         ss->staticEval = eval = (ss - 2)->staticEval;
@@ -841,7 +856,7 @@ Value Search::Worker::search(
         // Never assume anything about values stored in TT
         unadjustedStaticEval = ttData.eval;
         if (!is_valid(unadjustedStaticEval))
-            unadjustedStaticEval = evaluate(pos);
+            unadjustedStaticEval = staticEvaluation();
 
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
@@ -852,7 +867,7 @@ Value Search::Worker::search(
     }
     else
     {
-        unadjustedStaticEval = evaluate(pos);
+        unadjustedStaticEval = staticEvaluation();
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         // Static evaluation is saved as it was before adjustment by correction history
@@ -1134,6 +1149,10 @@ moves_loop:  // When in check, search starts here
                   &sharedHistory, ss->ply);
 
     value = bestValue;
+
+    if (!rootNode && depth >= policyMinDepth && (PvNode || cutNode) && !ss->inCheck
+        && !excludedMove && !seekMate && !is_decisive(beta) && policy.can_order(posKey))
+        mp.use_policy(policy, nodes.load(std::memory_order_relaxed), policyOrderWeight, policyLazy);
 
     int moveCount = 0;
 
@@ -1910,8 +1929,8 @@ TimePoint Search::Worker::elapsed() const {
 
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
-Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+Value Search::Worker::evaluate(const Position& pos, u8* policyFeatures) {
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable, policyFeatures);
 }
 
 namespace {
