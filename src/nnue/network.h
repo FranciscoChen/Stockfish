@@ -61,11 +61,13 @@ class Network {
               EvalFile&                    evalFile);
     bool save(const EvalFile& evalFile, const std::optional<std::filesystem::path>& filename) const;
 
+    u64   policy_trunk_id() const { return trunkId; }
     usize get_content_hash() const;
 
     Value evaluate(const Position&    pos,
                    AccumulatorStack&  accumulatorStack,
-                   AccumulatorCaches& cache) const;
+                   AccumulatorCaches& cache,
+                   u8*                policyFeatures = nullptr) const;
 
 
     void verify(const std::function<void(std::string_view)>& f,
@@ -102,6 +104,7 @@ class Network {
     u16                 layerStackIndex[RawLayerStacks];
     IndexType           storedLayerStacks = 0;
 
+    u64  trunkId     = 0;
     bool initialized = false;
 
     static constexpr u32 LayerStackTableHash = 0x5A7AB1E5u;

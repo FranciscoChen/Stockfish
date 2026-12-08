@@ -94,7 +94,8 @@ struct NetworkArchitecture {
     }
 
     i32 propagate(const TransformedFeatureType* transformedFeatures,
-                  const NNZInfo<L1>&            nnzInfo) const {
+                  const NNZInfo<L1>&            nnzInfo,
+                  u8*                           policyFeatures = nullptr) const {
         struct alignas(CacheLineSize) Buffer {
             alignas(CacheLineSize) typename decltype(fc_0)::OutputBuffer fc_0_out;
             alignas(CacheLineSize) typename decltype(ac_sqr_0)::OutputType
@@ -122,6 +123,12 @@ struct NetworkArchitecture {
         ac_sqr_1.propagate(buffer.fc_1_out, buffer.concat_buffer + FC_0_OUTPUTS * 2);
         ac_1.propagate(buffer.fc_1_out, buffer.concat_buffer + FC_0_OUTPUTS * 2 + FC_1_OUTPUTS);
 #endif
+
+        if (policyFeatures)
+        {
+            static_assert(2 * (FC_0_OUTPUTS + FC_1_OUTPUTS) == 128);
+            std::copy_n(buffer.concat_buffer, 128, policyFeatures);
+        }
 
         fc_2.propagate(buffer.concat_buffer, buffer.fc_2_out);
 

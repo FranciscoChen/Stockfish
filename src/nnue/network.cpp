@@ -158,7 +158,8 @@ int Network::layer_stack(const Position& pos) const {
 
 Value Network::evaluate(const Position&    pos,
                         AccumulatorStack&  accumulatorStack,
-                        AccumulatorCaches& cache) const {
+                        AccumulatorCaches& cache,
+                        u8*                policyFeatures) const {
 
     constexpr u64 alignment = CacheLineSize;
 
@@ -171,7 +172,7 @@ Value Network::evaluate(const Position&    pos,
     const int bucket = layer_stack(pos);
 
     featureTransformer.transform(pos, accumulatorStack, cache, transformedFeatures, nnzInfo);
-    const auto positional = network[bucket].propagate(transformedFeatures, nnzInfo);
+    const auto positional = network[bucket].propagate(transformedFeatures, nnzInfo, policyFeatures);
     return static_cast<Value>(positional);
 }
 
@@ -248,12 +249,29 @@ NnueEvalTrace Network::trace_evaluate(const Position&    pos,
 }
 
 
+// Identify the serialized value weights independent of ISA-specific in-memory layout.
+static u64 fingerprint(u64 state, const unsigned char* bytes, usize size) {
+    for (usize i = 0; i < size; ++i)
+        state = (state ^ bytes[i]) * 1099511628211ULL;
+    return state;
+}
+constexpr u64 FnvOffset = 14695981039346656037ULL;
+
 void Network::load_external(const fs::path& dir, const fs::path& evalfilePath, EvalFile& evalFile) {
     std::ifstream stream(dir / evalfilePath, std::ios::binary);
     auto          description = load(stream);
 
     if (description.has_value())
     {
+        stream.clear();
+        stream.seekg(0);
+        unsigned char block[32768];
+        trunkId = FnvOffset;
+        do
+        {
+            stream.read(reinterpret_cast<char*>(block), sizeof(block));
+            trunkId = fingerprint(trunkId, block, usize(stream.gcount()));
+        } while (stream);
         evalFile.current        = evalfilePath;
         evalFile.netDescription = description.value();
     }
@@ -283,6 +301,7 @@ void Network::load_internal(EvalFile& evalFile) {
 
     if (description.has_value())
     {
+        trunkId                 = fingerprint(FnvOffset, gEmbeddedNNUEData, gEmbeddedNNUESize);
         evalFile.current        = evalFile.defaultName;
         evalFile.netDescription = description.value();
     }
@@ -310,6 +329,7 @@ usize Network::get_content_hash() const {
         return 0;
 
     usize h = 0;
+    hash_combine(h, trunkId);
     hash_combine(h, featureTransformer);
     for (const u16 f : layerStackFallback)
         hash_combine(h, f);

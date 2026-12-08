@@ -27,6 +27,7 @@
 namespace Stockfish {
 
 class Position;
+class PolicyV7;
 
 enum Stages : i8;
 
@@ -53,8 +54,15 @@ class MovePicker {
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*);
     Move next_move();
     void skip_quiet_moves();
+    void use_policy(PolicyV7& scorer, u64 nodes, int weight, bool lazy) {
+        policy      = &scorer;
+        policyNodes = nodes;
+        orderWeight = weight;
+        lazyPolicy  = lazy;
+    }
 
    private:
+    void rank_quiets();
     template<typename Pred>
     Move select(Pred);
     template<GenType T>
@@ -74,6 +82,10 @@ class MovePicker {
     Depth                        depth;
     int                          ply;
     bool                         skipQuiets = false;
+    PolicyV7*                    policy     = nullptr;
+    u64                          policyNodes;
+    int                          orderWeight;
+    bool                         lazyPolicy;
     ExtMove                      moves[MAX_MOVES];
 };
 
