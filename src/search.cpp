@@ -197,6 +197,13 @@ void Search::Worker::ensure_network_replicated() {
 }
 
 void Search::Worker::start_searching() {
+    policyOrderWeight = int(options["PolicyOrderWeight"]);
+    policyMinDepth = int(options["PolicyMinDepth"]);
+    if (!policy.begin_search(std::string(options["PolicyFile"])))
+    {
+        sync_cout << "info string ERROR: Invalid V6 PolicyFile" << sync_endl;
+        std::exit(EXIT_FAILURE);
+    }
 
     accumulatorStack.reset();
 
@@ -740,6 +747,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    policy.clear_cache();
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
@@ -1180,6 +1188,10 @@ moves_loop:  // When in check, search starts here
                   &sharedHistory, ss->ply);
 
     value = bestValue;
+
+    if (!rootNode && depth >= policyMinDepth && (PvNode || cutNode) && !ss->inCheck
+        && !excludedMove && !seekMate && !is_decisive(beta) && policy.available())
+        mp.use_policy(policy, nodes.load(std::memory_order_relaxed), policyOrderWeight);
 
     int moveCount = 0;
 
