@@ -17,6 +17,7 @@
 */
 
 #include "network.h"
+#include "material_stack.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -138,22 +139,7 @@ bool Network::save(const EvalFile& evalFile, const std::optional<fs::path>& file
 }
 
 int Network::layer_stack(const Position& pos) const {
-    const Color stm    = pos.side_to_move();
-    const int   band   = (pos.count<ALL_PIECES>() - 1) / 4;
-    const int   queens = 2 * bool(pos.pieces(stm, QUEEN)) + bool(pos.pieces(~stm, QUEEN));
-
-    // Pawn layout: 0 if pawns stand on both board halves, 1 if on one half only, 2 if there are no pawns
-    constexpr Bitboard QueenSide = FileABB | FileBBB | FileCBB | FileDBB;
-    const Bitboard     pawns     = pos.pieces(PAWN);
-    const int          layout    = !pawns ? 2 : (pawns & QueenSide) && (pawns & ~QueenSide) ? 0 : 1;
-
-    // Officers are the pieces other than pawns and kings
-    const auto officers = [&](Color c) {
-        return popcount(pos.pieces(c) & ~pos.pieces(PAWN, KING));
-    };
-    const bool many = std::max(officers(WHITE), officers(BLACK)) >= 2;
-
-    return layerStackIndex[((band * 4 + queens) * 3 + layout) * 2 + many];
+    return layerStackIndex[material_stack_index(pos, pos.count<ALL_PIECES>())];
 }
 
 Value Network::evaluate(const Position&    pos,

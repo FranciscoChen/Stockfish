@@ -1423,6 +1423,8 @@ network.o nnue/network.o: $$(wildcard $$(network_file))
   endif
 endif
 
+movepick.o: policy-v6-embedded.policy
+
 clang-profile-use icx-profile-use: | $(patsubst %/,%,$(scratch_prefix))
 
 clang-profile-make:
@@ -1478,7 +1480,7 @@ icx-profile-use:
 ifeq ($(UNIVERSAL_BUILD),true)
 
 # Top-level tracked items in src/ (directories and files)
-TRACKED_TOP := $(sort $(foreach f,$(SRCS) $(HEADERS) Makefile incbin,$(firstword $(subst /, ,$(f)))))
+TRACKED_TOP := $(sort $(foreach f,$(SRCS) $(HEADERS) Makefile incbin policy-v6-embedded.policy policy_v6.h policy_v6_accumulator.h policy_v6_dot.h,$(firstword $(subst /, ,$(f)))))
 
 UNIVERSAL_FINAL_FLAGS := -fno-exceptions -Os \
 			 -Wno-c++26-extensions -Wno-c23-extensions # suppress #embed warnings
