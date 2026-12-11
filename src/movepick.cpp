@@ -18,11 +18,13 @@
 
 #include "movepick.h"
 
+#include <algorithm>
 #include <cassert>
 #include <limits>
 
 #include "bitboard.h"
 #include "misc.h"
+#include "policy_v6.h"
 #include "position.h"
 
 namespace Stockfish {
@@ -32,6 +34,7 @@ enum Stages : i8 {
     INIT_FIRST_STAGE,
 
     GOOD_CAPTURE,
+    RANK_REMAINING_QUIETS,
     GOOD_QUIET,
     BAD_MOVES,
 
@@ -273,12 +276,78 @@ Move MovePicker::select(Pred filter) {
     return Move::none();
 }
 
+namespace {
+constexpr int GoodQuietThreshold = -14000;
+}
+
+void MovePicker::rank_quiets(int prefix) {
+    constexpr int Limit = PolicyV6::ShortlistSize;
+    const bool quietOnly = policy->quiet_only();
+    if (!orderWeight)
+        return;
+    ExtMove* slots[Limit];
+    ExtMove candidates[Limit];
+    float logits[Limit];
+    int count = 0;
+    for (ExtMove* it = cur; it != endCur && count < Limit && prefix > 0; ++it)
+    {
+        if (it->value <= GoodQuietThreshold)
+            break;
+        if (*it == ttMove)
+            continue;
+        --prefix;
+        if (quietOnly ? !Policy::Quiet::candidate(pos, *it) : it->type_of() != NORMAL)
+            continue;
+        if (policy->v11())
+        {
+            const Piece pc = pos.moved_piece(*it);
+            const Square to = it->to_sq();
+            const int stat = quiet_stat_score((*mainHistory)[pos.side_to_move()][it->raw()],
+                                              (*continuationHistory[0])[pc][to],
+                                              (*continuationHistory[1])[pc][to]);
+            if (stat >= 1024 || it->value >= 1024)
+            {
+                if (count)
+                    break;
+                continue;
+            }
+        }
+        if (count && slots[0]->value - it->value > 2048)
+            break;
+        slots[count] = it;
+        candidates[count++] = *it;
+    }
+    if (count < 2 || !policy->score(pos, candidates, count, logits, policyNodes))
+        return;
+
+    const float maximum = *std::max_element(logits, logits + count);
+    float mean = 0;
+    for (int i = 0; i < count; ++i)
+        mean += logits[i];
+    mean /= count;
+    const float margin = maximum - mean;
+    const float weight = orderWeight * std::min(margin, 1.0f);
+    float priority[Limit];
+    for (int i = 0; i < count; ++i)
+        priority[i] = candidates[i].value
+                    + (quietOnly
+                         ? std::clamp(orderWeight * (logits[i] - mean), 0.0f, 1024.0f)
+                         : weight * std::clamp(logits[i] - maximum, -2.0f, 0.0f));
+
+    for (int i = 0; i < std::min(count, 3); ++i)
+    {
+        const int best = int(std::max_element(priority + i, priority + count) - priority);
+        std::rotate(priority + i, priority + best, priority + best + 1);
+        std::rotate(candidates + i, candidates + best, candidates + best + 1);
+    }
+    for (int i = 0; i < count; ++i)
+        *slots[i] = candidates[i];
+}
+
 // This is the most important method of the MovePicker class. We emit one
 // new legal move on every call until there are no more moves left,
 // picking the move with the highest score from a list of generated moves.
-Move MovePicker::next_move() {
-
-    constexpr int goodQuietThreshold = -14000;
+Move MovePicker::next_move(int searched, Depth currentDepth) {
 dispatch:
     switch (stage)
     {
@@ -300,6 +369,12 @@ dispatch:
         stage = first_stage;
         goto dispatch;
 
+    case RANK_REMAINING_QUIETS :
+        if (endCur - cur >= 2)
+            rank_quiets();
+        stage = GOOD_QUIET;
+        goto dispatch;
+
     case GOOD_CAPTURE :
         if (Move move = select([&]() {
                 if (pos.see_ge(*cur, -cur->value / 18))
@@ -318,13 +393,35 @@ dispatch:
             endCur = generate_and_score<QUIETS>();
 
             partial_insertion_sort(cur, endCur, -3560 * depth);
-
+            if (policy)
+            {
+                if (policy->quiet_only())
+                {
+                    const int minDepth = policyPv && currentDepth < 12
+                                       ? (currentDepth - 1) % 3 + 1 : currentDepth;
+                    if (currentDepth >= policyGate)
+                        rank_quiets((3 + minDepth * minDepth) / 2 - searched);
+                }
+                else if (!lazyPolicy)
+                    rank_quiets();
+                else
+                {
+                    // Search the first history quiet before paying for the policy shortlist.
+                    if (cur != endCur && *cur == ttMove)
+                        ++cur;
+                    if (cur != endCur && cur->value > GoodQuietThreshold)
+                    {
+                        stage = RANK_REMAINING_QUIETS;
+                        return *cur++;
+                    }
+                }
+            }
             stage = GOOD_QUIET;
             [[fallthrough]];
 
         case GOOD_QUIET :
             if (Move move = select([&]() {
-                    if (cur->value > goodQuietThreshold)
+                    if (cur->value > GoodQuietThreshold)
                         return true;
                     *endBadMoves++ = *cur;
                     return false;
@@ -355,7 +452,7 @@ dispatch:
 
 void MovePicker::skip_quiet_moves() {
     skipQuiets = true;
-    if (stage == BAD_MOVES || stage == GOOD_QUIET)
+    if (stage == BAD_MOVES || stage == GOOD_QUIET || stage == RANK_REMAINING_QUIETS)
         endCur = endBadMoves = endBadCaptures;  // discards current-stage and bad quiet moves
 }
 

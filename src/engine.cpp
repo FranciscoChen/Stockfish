@@ -1,3 +1,4 @@
+#include "policy_v6.h"
 /*
   Stockfish, a UCI chess playing engine derived from Glaurung 2.1
   Copyright (C) 2004-2026 The Stockfish developers (see AUTHORS file)
@@ -101,6 +102,17 @@ Engine::Engine(std::optional<std::filesystem::path> path) :
 
     options.add(  //
       "MultiPV", Option(1, 1, MAX_MOVES));
+
+    const auto policyFile = std::string("<embedded-v11>");
+    options.add("PolicyFile", Option(policyFile.c_str(), [this](const Option&) {
+        search_clear();
+        return std::nullopt;
+    }));
+    options.add("PolicyMinDepth", Option(5, 4, 32));
+    options.add("PolicyQuietDepth", Option(7, 5, 32));
+    options.add("PolicyV11Depth", Option(9, 6, 32));
+    options.add("PolicyLazy", Option(true));
+    options.add("PolicyOrderWeight", Option(1024, 0, 2048));
 
     options.add("Skill Level", Option(20, 0, 20));
 
@@ -380,4 +392,20 @@ std::string Engine::thread_allocation_information_as_string() const {
 
     return ss.str();
 }
+}
+
+#if !defined(_MSC_VER) && !defined(__wasm__)
+    #define INCBIN_SILENCE_BITCODE_WARNING
+    #define INCBIN_PREFIX Stockfish
+    #include "incbin/incbin.h"
+INCBIN(Stockfish::i8, EmbeddedV11, "policy-v11-embedded.policy");
+#endif
+
+std::string Stockfish::PolicyV6::embedded_v11() {
+#if !defined(_MSC_VER) && !defined(__wasm__)
+    return {reinterpret_cast<const char*>(INCBIN_CONCATENATE(Stockfish, EmbeddedV11Data)),
+            INCBIN_CONCATENATE(Stockfish, EmbeddedV11Size)};
+#else
+    return {};
+#endif
 }

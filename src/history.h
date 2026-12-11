@@ -35,6 +35,11 @@
 
 namespace Stockfish {
 
+inline int quiet_stat_score(int main, int continuation0, int continuation1) {
+    return (2252 * main + 1126 * continuation0 + 1093 * continuation1) / 1024;
+}
+
+
 constexpr int PAWN_HISTORY_BASE_SIZE   = 8192;  // has to be a power of 2
 constexpr int UINT_16_HISTORY_SIZE     = std::numeric_limits<u16>::max() + 1;
 constexpr int CORRHIST_BASE_SIZE       = 2 * UINT_16_HISTORY_SIZE;

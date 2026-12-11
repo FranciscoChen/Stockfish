@@ -19,6 +19,8 @@
 #ifndef MOVEPICK_H_INCLUDED
 #define MOVEPICK_H_INCLUDED
 
+#include <algorithm>
+
 #include "history.h"
 #include "misc.h"
 #include "movegen.h"
@@ -29,6 +31,7 @@ namespace Stockfish {
 class Position;
 
 enum Stages : i8;
+class PolicyV6;
 
 // The MovePicker class is used to pick one legal move at a time from the
 // current position. The most important method is next_move(), which emits one
@@ -51,10 +54,31 @@ class MovePicker {
                const SharedHistories*,
                int);
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*);
-    Move next_move();
+    Move next_move(int searched = 0, Depth currentDepth = 0);
     void skip_quiet_moves();
 
+    // Check the same minimum depth when capturing features and ordering quiets.
+    static constexpr Depth v11_gate(Move ttMove, bool cutNode, Depth minDepth) {
+        // PV nodes wait for 9/8. Cut nodes use the configured gate.
+        return (cutNode ? minDepth : std::max(minDepth, 9)) - !ttMove;
+    }
+
+    void use_policy(PolicyV6& scorer, u64 nodes, int weight, bool lazy, bool pv, Depth gate) {
+        policy      = &scorer;
+        policyNodes = nodes;
+        orderWeight = weight;
+        lazyPolicy  = lazy;
+        policyPv    = pv;
+        policyGate  = gate;
+    }
+
+
    private:
+    void rank_quiets(int prefix = MAX_MOVES);
+    int  orderWeight;
+
+    PolicyV6* policy = nullptr;
+    u64 policyNodes = 0;
     template<typename Pred>
     Move select(Pred);
     template<GenType T>
@@ -74,6 +98,9 @@ class MovePicker {
     Depth                        depth;
     int                          ply;
     bool                         skipQuiets = false;
+    bool                         lazyPolicy = true;
+    bool                         policyPv = false;
+    Depth                        policyGate = 0;
     ExtMove                      moves[MAX_MOVES];
 };
 

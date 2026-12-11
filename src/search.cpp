@@ -197,6 +197,16 @@ void Search::Worker::ensure_network_replicated() {
 }
 
 void Search::Worker::start_searching() {
+    policyOrderWeight = int(options["PolicyOrderWeight"]);
+    policyMinDepth = int(options["PolicyMinDepth"]);
+    policyQuietDepth = int(options["PolicyQuietDepth"]);
+    policyV11Depth = int(options["PolicyV11Depth"]);
+    policyLazy = bool(options["PolicyLazy"]);
+    if (!policy.begin_search(std::string(options["PolicyFile"]), network[numaAccessToken].policy_trunk_id()))
+    {
+        sync_cout << "info string ERROR: Invalid policy file or incompatible evaluation network" << sync_endl;
+        std::exit(EXIT_FAILURE);
+    }
 
     accumulatorStack.reset();
 
@@ -344,6 +354,33 @@ bool Search::Worker::iterative_deepening() {
            && !(limits.depth && mainThread && rootDepth >= limits.depth))
     {
         rootDepth++;
+        if (rootDepth == 1 && policy.v11() && !rootPos.checkers())
+        {
+            u8 features[Policy::V11::InputDim];
+            evaluate(rootPos, features);
+            auto& context = policy.context(rootPos.key(), features);
+            const auto [hit, data, writer] = tt.probe(rootPos.key());
+            auto eligible = [&](const RootMove& rm) {
+                return !(hit && rm.pv[0] == data.move) && Policy::Quiet::candidate(rootPos, rm.pv[0]);
+            };
+            // Only reorder contiguous quiet slots of equal tablebase rank.
+            for (auto first = rootMoves.begin(); first != rootMoves.end();)
+            {
+                if (!eligible(*first)) { ++first; continue; }
+                auto last = first;
+                std::vector<std::pair<int, RootMove>> ranked;
+                while (last != rootMoves.end() && last->tbRank == first->tbRank && eligible(*last))
+                {
+                    ranked.emplace_back(policy.v11_score(rootPos, last->pv[0], context), *last);
+                    ++last;
+                }
+                std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                    return a.first > b.first;
+                });
+                for (auto& entry : ranked)
+                    *first++ = std::move(entry.second);
+            }
+        }
 
         // Do not tune these values. They are not intended for playing strength.
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
@@ -740,6 +777,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    policy.clear_cache();
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
@@ -872,6 +910,17 @@ Value Search::Worker::search(
 
     // Step 5. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
+    const bool  v11        = policy.v11();
+    const bool  policyNode = !rootNode && (PvNode || cutNode);
+    const Depth policyGate = v11 ? MovePicker::v11_gate(ttData.move, cutNode, policyV11Depth)
+                           : policy.quiet_only() ? policyQuietDepth - !ttData.move
+                                                 : policyMinDepth;
+
+    auto staticEvaluation = [&] {
+        const bool saveFeatures = policyNode && depth >= policyGate && policy.shared_eval()
+                               && !seekMate && !is_decisive(beta);
+        return evaluate(pos, saveFeatures ? policy.capture_eval(posKey) : nullptr);
+    };
 
     // Skip early pruning when in check
     if (ss->inCheck)
@@ -883,7 +932,7 @@ Value Search::Worker::search(
         // Never assume anything about values stored in TT
         unadjustedStaticEval = ttData.eval;
         if (!is_valid(unadjustedStaticEval))
-            unadjustedStaticEval = evaluate(pos);
+            unadjustedStaticEval = staticEvaluation();
 
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
@@ -894,7 +943,7 @@ Value Search::Worker::search(
     }
     else
     {
-        unadjustedStaticEval = evaluate(pos);
+        unadjustedStaticEval = staticEvaluation();
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         // Static evaluation is saved as it was before adjustment by correction history
@@ -1181,11 +1230,16 @@ moves_loop:  // When in check, search starts here
 
     value = bestValue;
 
+    if (policyNode && depth >= policyGate
+        && !ss->inCheck && !excludedMove && !seekMate && !is_decisive(beta)
+        && policy.can_order(posKey))
+        mp.use_policy(policy, nodes.load(std::memory_order_relaxed), policyOrderWeight, policyLazy, PvNode, policyGate);
+
     int moveCount = 0;
 
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
-    while ((move = mp.next_move()) != Move::none())
+    while ((move = mp.next_move(moveCount, depth)) != Move::none())
     {
         assert(move.is_ok());
 
@@ -1961,8 +2015,8 @@ TimePoint Search::Worker::elapsed() const {
 
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
-Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+Value Search::Worker::evaluate(const Position& pos, u8* policyFeatures) {
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable, policyFeatures, policy.v11());
 }
 
 namespace {

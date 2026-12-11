@@ -17,6 +17,7 @@
 */
 
 #include "network.h"
+#include "material_stack.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -138,40 +139,22 @@ bool Network::save(const EvalFile& evalFile, const std::optional<fs::path>& file
 }
 
 int Network::layer_stack(const Position& pos) const {
-    const Color stm    = pos.side_to_move();
-    const int   band   = (pos.count<ALL_PIECES>() - 1) / 4;
-    const int   queens = 2 * bool(pos.pieces(stm, QUEEN)) + bool(pos.pieces(~stm, QUEEN));
-
-    // Pawn layout: 0 if pawns stand on both board halves, 1 if on one half only, 2 if there are no pawns
-    constexpr Bitboard QueenSide = FileABB | FileBBB | FileCBB | FileDBB;
-    const Bitboard     pawns     = pos.pieces(PAWN);
-    const int          layout    = !pawns ? 2 : (pawns & QueenSide) && (pawns & ~QueenSide) ? 0 : 1;
-
-    // Officers are the pieces other than pawns and kings
-    const auto officers = [&](Color c) {
-        return popcount(pos.pieces(c) & ~pos.pieces(PAWN, KING));
-    };
-    const bool many = std::max(officers(WHITE), officers(BLACK)) >= 2;
-
-    return layerStackIndex[((band * 4 + queens) * 3 + layout) * 2 + many];
+    return layerStackIndex[material_stack_index(pos, pos.count<ALL_PIECES>())];
 }
 
 Value Network::evaluate(const Position&    pos,
                         AccumulatorStack&  accumulatorStack,
-                        AccumulatorCaches& cache) const {
+                        AccumulatorCaches& cache,
+                        u8*       policyFeatures,
+                        bool               raw) const {
 
-    constexpr u64 alignment = CacheLineSize;
-
-    alignas(alignment) TransformedFeatureType transformedFeatures[FeatureTransformer::BufferSize];
-
-    ASSERT_ALIGNED(transformedFeatures, alignment);
-
+    alignas(CacheLineSize) TransformedFeatureType transformedFeatures[FeatureTransformer::BufferSize];
     NNZInfo<L1> nnzInfo;
-
     const int bucket = layer_stack(pos);
-
     featureTransformer.transform(pos, accumulatorStack, cache, transformedFeatures, nnzInfo);
-    const auto positional = network[bucket].propagate(transformedFeatures, nnzInfo);
+    if (raw && policyFeatures)
+        std::copy_n(transformedFeatures, L1, policyFeatures);
+    const auto positional = network[bucket].propagate(transformedFeatures, nnzInfo, raw ? nullptr : policyFeatures);
     return static_cast<Value>(positional);
 }
 
@@ -248,12 +231,28 @@ NnueEvalTrace Network::trace_evaluate(const Position&    pos,
 }
 
 
+// Identify the serialized value weights independent of ISA-specific in-memory layout.
+static u64 fingerprint(u64 state, const unsigned char* bytes, usize size) {
+    for (usize i = 0; i < size; ++i)
+        state = (state ^ bytes[i]) * 1099511628211ULL;
+    return state;
+}
+constexpr u64 FnvOffset = 14695981039346656037ULL;
+
 void Network::load_external(const fs::path& dir, const fs::path& evalfilePath, EvalFile& evalFile) {
     std::ifstream stream(dir / evalfilePath, std::ios::binary);
     auto          description = load(stream);
 
     if (description.has_value())
     {
+        stream.clear();
+        stream.seekg(0);
+        unsigned char block[32768];
+        trunkId = FnvOffset;
+        do {
+            stream.read(reinterpret_cast<char*>(block), sizeof(block));
+            trunkId = fingerprint(trunkId, block, usize(stream.gcount()));
+        } while (stream);
         evalFile.current        = evalfilePath;
         evalFile.netDescription = description.value();
     }
@@ -283,6 +282,7 @@ void Network::load_internal(EvalFile& evalFile) {
 
     if (description.has_value())
     {
+        trunkId = fingerprint(FnvOffset, gEmbeddedNNUEData, gEmbeddedNNUESize);
         evalFile.current        = evalFile.defaultName;
         evalFile.netDescription = description.value();
     }
@@ -310,6 +310,7 @@ usize Network::get_content_hash() const {
         return 0;
 
     usize h = 0;
+    hash_combine(h, trunkId);
     hash_combine(h, featureTransformer);
     for (const u16 f : layerStackFallback)
         hash_combine(h, f);
