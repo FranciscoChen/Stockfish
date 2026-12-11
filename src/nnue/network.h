@@ -61,11 +61,13 @@ class Network {
               EvalFile&                    evalFile);
     bool save(const EvalFile& evalFile, const std::optional<std::filesystem::path>& filename) const;
 
+    u64 policy_trunk_id() const { return trunkId; }
     usize get_content_hash() const;
 
     Value evaluate(const Position&    pos,
                    AccumulatorStack&  accumulatorStack,
-                   AccumulatorCaches& cache) const;
+                   AccumulatorCaches& cache,
+                   u8*       policyFeatures = nullptr) const;
 
 
     void verify(const std::function<void(std::string_view)>& f,
@@ -80,6 +82,7 @@ class Network {
     void load_internal(EvalFile&);
 
    private:
+    u64 trunkId = 0;
     void initialize();
 
     bool                       save(std::ostream&, const std::string&) const;
