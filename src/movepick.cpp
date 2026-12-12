@@ -18,12 +18,14 @@
 
 #include "movepick.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>  // IWYU pragma: keep
 #include <limits>
 
 #include "bitboard.h"
 #include "misc.h"
+#include "policy_v12.h"
 #include "position.h"
 
 namespace Stockfish {
@@ -351,12 +353,82 @@ Move MovePicker::select(Pred filter) {
     return Move::none();
 }
 
+namespace {
+int quiet_stat_score(int main, int continuation0, int continuation1) {
+    return (2236 * main + 1160 * continuation0 + 1082 * continuation1) / 1024;
+}
+
+constexpr int GoodQuietThreshold = -14000;
+}
+
+// Restrict the shortlist to weak histories before the move-count pruning limit.
+void MovePicker::rank_quiets(int prefix) {
+    constexpr int Limit = PolicyV12::ShortlistSize;
+    ExtMove* slots[Limit];
+    ExtMove candidates[Limit];
+    float logits[Limit];
+    int count = 0;
+    for (ExtMove* it = cur; it != endCur && count < Limit && prefix > 0; ++it)
+    {
+        if (it->value <= GoodQuietThreshold)
+            break;
+        if (*it == ttMove)
+            continue;
+        --prefix;
+        if (!Policy::candidate(pos, *it))
+            continue;
+        const Piece pc = pos.moved_piece(*it);
+        const Square to = it->to_sq();
+        const int stat = quiet_stat_score((*mainHistory)[pos.side_to_move()][it->raw()],
+                                          (*continuationHistory[0])[pc][to],
+                                          (*continuationHistory[1])[pc][to]);
+        if (stat >= 512 || it->value >= 512)
+        {
+            if (count)
+                break;
+            continue;
+        }
+        if (count && slots[0]->value - it->value > 2048)
+            break;
+        slots[count] = it;
+        candidates[count++] = *it;
+    }
+    if (count < 2 || !policy->score(pos, candidates, count, logits, policyNodes))
+        return;
+
+    // A clear winner within the shortlist may overtake nearby weak histories.
+    const int best = int(std::max_element(logits, logits + count) - logits);
+    int second = best == 0 ? 1 : 0;
+    int tail = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        if (i != best && logits[i] > logits[second])
+            second = i;
+        if (logits[i] < logits[tail])
+            tail = i;
+    }
+    const float margin = logits[best] - logits[second];
+    if (margin < 0.5f)
+        return;
+
+    policyBest = candidates[best];
+    if (count >= 4 && logits[best] - logits[tail] >= 2.5f
+        && candidates[tail].value < 0 && logits[tail] < logits[second])
+        policyTail = candidates[tail];
+
+    const int bonus = int(std::min(512.0f, 384.0f * margin));
+    int target = best;
+    while (target && candidates[best].value + bonus > candidates[target - 1].value)
+        --target;
+    for (int i = best; i > target; --i)
+        *slots[i] = candidates[i - 1];
+    *slots[target] = candidates[best];
+}
+
 // This is the most important method of the MovePicker class. We emit one
 // new legal move on every call until there are no more moves left,
 // picking the move with the highest score from a list of generated moves.
-Move MovePicker::next_move() {
-
-    constexpr int goodQuietThreshold = -14000;
+Move MovePicker::next_move(int searched, Depth currentDepth) {
 dispatch:
     switch (stage)
     {
@@ -397,12 +469,17 @@ dispatch:
 
             partial_insertion_sort(cur, endCur, -3560 * depth);
 
+            if (policy && currentDepth >= policyGate)
+            {
+                const int d = policyPv && currentDepth < 12 ? (currentDepth - 1) % 3 + 1 : currentDepth;
+                rank_quiets((3 + d * d) / 2 - searched);
+            }
             stage = GOOD_QUIET;
             [[fallthrough]];
 
         case GOOD_QUIET :
             if (Move move = select([&]() {
-                    if (cur->value > goodQuietThreshold)
+                    if (cur->value > GoodQuietThreshold)
                         return true;
                     *endBadMoves++ = *cur;
                     return false;
