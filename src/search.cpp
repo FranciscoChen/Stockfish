@@ -197,6 +197,7 @@ void Search::Worker::ensure_network_replicated() {
 }
 
 void Search::Worker::start_searching() {
+    policy.begin_search(network[numaAccessToken].policy_trunk_id());
 
     accumulatorStack.reset();
 
@@ -344,6 +345,33 @@ bool Search::Worker::iterative_deepening() {
            && !(limits.depth && mainThread && rootDepth >= limits.depth))
     {
         rootDepth++;
+        if (rootDepth == 1 && policy.enabled() && !rootPos.checkers())
+        {
+            u8 features[Policy::InputDim];
+            evaluate(rootPos, features);
+            auto& context = policy.context(rootPos.key(), features);
+            const auto [hit, data, writer] = tt.probe(rootPos.key());
+            auto eligible = [&](const RootMove& rm) {
+                return !(hit && rm.pv[0] == data.move) && Policy::candidate(rootPos, rm.pv[0]);
+            };
+            // Only reorder contiguous quiet slots of equal tablebase rank.
+            for (auto first = rootMoves.begin(); first != rootMoves.end();)
+            {
+                if (!eligible(*first)) { ++first; continue; }
+                auto last = first;
+                std::vector<std::pair<int, RootMove>> ranked;
+                while (last != rootMoves.end() && last->tbRank == first->tbRank && eligible(*last))
+                {
+                    ranked.emplace_back(policy.move_score(rootPos, last->pv[0], context), *last);
+                    ++last;
+                }
+                std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                    return a.first > b.first;
+                });
+                for (auto& entry : ranked)
+                    *first++ = std::move(entry.second);
+            }
+        }
 
         // Do not tune these values. They are not intended for playing strength.
         int seekMateThreshold = 750 + 220000 / (rootDepth * rootDepth);
@@ -741,6 +769,7 @@ void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
 
 // Reset histories, usually before a new game
 void Search::Worker::clear() {
+    policy.clear_cache();
     mainHistory.fill(-5);
     captureHistory.fill(-731);
 
@@ -873,6 +902,15 @@ Value Search::Worker::search(
 
     // Step 5. Static evaluation of the position
     Value unadjustedStaticEval = VALUE_NONE;
+    // Cut nodes use 9/8 and PV nodes use 9/8, depending on TT move availability.
+    const bool  policyNode = !rootNode && (PvNode || cutNode) && policy.enabled();
+    const Depth policyGate = 9 - !ttData.move;
+
+    auto staticEvaluation = [&] {
+        const bool saveFeatures = policyNode && depth >= policyGate
+                               && !seekMate && !is_decisive(beta);
+        return evaluate(pos, saveFeatures ? policy.capture_eval(posKey) : nullptr);
+    };
 
     // Skip early pruning when in check
     if (ss->inCheck)
@@ -884,7 +922,7 @@ Value Search::Worker::search(
         // Never assume anything about values stored in TT
         unadjustedStaticEval = ttData.eval;
         if (!is_valid(unadjustedStaticEval))
-            unadjustedStaticEval = evaluate(pos);
+            unadjustedStaticEval = staticEvaluation();
 
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
@@ -895,7 +933,7 @@ Value Search::Worker::search(
     }
     else
     {
-        unadjustedStaticEval = evaluate(pos);
+        unadjustedStaticEval = staticEvaluation();
         ss->staticEval = eval = to_corrected_static_eval(unadjustedStaticEval, correctionValue);
 
         // Static evaluation is saved as it was before adjustment by correction history
@@ -1182,11 +1220,16 @@ moves_loop:  // When in check, search starts here
 
     value = bestValue;
 
+    if (policyNode && depth >= policyGate
+        && !ss->inCheck && !excludedMove && !seekMate && !is_decisive(beta)
+        && policy.can_order(posKey))
+        mp.use_policy(policy, nodes.load(std::memory_order_relaxed), PvNode, policyGate);
+
     int moveCount = 0;
 
     // Step 14. Loop through all legal moves until no moves remain
     // or a beta cutoff occurs.
-    while ((move = mp.next_move()) != Move::none())
+    while ((move = mp.next_move(moveCount, depth)) != Move::none())
     {
         assert(move.is_ok());
 
@@ -1440,6 +1483,15 @@ moves_loop:  // When in check, search starts here
             // are not allowed deep, relative to rootDepth, in the search tree.
             Depth d =
               std::max(1, newDepth + std::min(-r / 1024, ss->ply < 2 * rootDepth ? 2 : 0)) + PvNode;
+
+            // Reuse the shortlist only for reduced, non-tactical cut-node quiets.
+            if (cutNode && !capture && !givesCheck && !ss->inCheck && !extension
+                && depth >= policyGate && move.type_of() == NORMAL && d < newDepth)
+            {
+                const int adjustment = mp.policy_reduction(move);
+                if (adjustment < 0 || (adjustment > 0 && moveCount >= 5 && ss->statScore < 0))
+                    d = std::clamp(newDepth - (r + adjustment) / 1024, 1, newDepth);
+            }
 
             ss->reduction = newDepth - d;
             value         = -search<NonPV>(pos, ss + 1, -(alpha + 1), -alpha, d, true);
@@ -1962,8 +2014,8 @@ TimePoint Search::Worker::elapsed() const {
 
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
-Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+Value Search::Worker::evaluate(const Position& pos, u8* policyFeatures) {
+    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable, policyFeatures);
 }
 
 namespace {
