@@ -29,6 +29,7 @@ namespace Stockfish {
 class Position;
 
 enum Stages : i8;
+class PolicyV11;
 
 // The MovePicker class is used to pick one legal move at a time from the
 // current position. The most important method is next_move(), which emits one
@@ -51,10 +52,22 @@ class MovePicker {
                const SharedHistories*,
                int);
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*);
-    Move next_move();
+    Move next_move(int searched = 0, Depth currentDepth = 0);
     void skip_quiet_moves();
 
+    void use_policy(PolicyV11& scorer, u64 nodes, bool pv, Depth gate) {
+        policy      = &scorer;
+        policyNodes = nodes;
+        policyPv    = pv;
+        policyGate  = gate;
+    }
+
+
    private:
+    void rank_quiets(int prefix);
+
+    PolicyV11* policy = nullptr;
+    u64 policyNodes = 0;
     template<typename Pred>
     Move select(Pred);
     template<GenType T>
@@ -74,6 +87,8 @@ class MovePicker {
     Depth                        depth;
     int                          ply;
     bool                         skipQuiets = false;
+    bool                         policyPv = false;
+    Depth                        policyGate = 0;
     ExtMove                      moves[MAX_MOVES];
 };
 
