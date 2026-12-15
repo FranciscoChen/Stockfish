@@ -70,6 +70,42 @@ using namespace Search;
 
 namespace {
 
+struct ClockPrior {
+    Move first = Move::none(), second = Move::none(), third = Move::none();
+
+    bool clearFirst = false;
+
+    double scale(Move m) const {
+        if (m == first && clearFirst)
+            return 0.88;
+        return m == first || m == second || m == third ? 0.95 : 1.0;
+    }
+};
+
+ClockPrior clock_prior(const Position& pos, const RootMoves& moves, i16* scores) {
+    ExtMove ranked[MAX_MOVES];
+    auto* end = ranked;
+    for (const auto& rm : moves)
+        *end++ = rm.pv[0];
+
+    score_root_moves(pos, ranked, end, scores);
+
+    std::partial_sort(ranked, ranked + std::min<usize>(4, moves.size()), end,
+                      [](const ExtMove& a, const ExtMove& b) { return a.value > b.value; });
+    auto quiet = [&](Move m) { return m.type_of() == NORMAL && !pos.capture(m) ? m : Move::none(); };
+    ClockPrior prior;
+    prior.clearFirst = ranked[0].value - ranked[1].value >= 16;
+    const bool clearThree = moves.size() >= 4 && ranked[2].value > ranked[3].value;
+    if (prior.clearFirst || clearThree)
+        prior.first = quiet(ranked[0]);
+    if (clearThree)
+    {
+        prior.second = quiet(ranked[1]);
+        prior.third  = quiet(ranked[2]);
+    }
+    return prior;
+}
+
 constexpr u64 NODES_LIMIT_OUTPUT = 10'000'000;
 
 constexpr int SEARCHEDLIST_CAPACITY = 32;
@@ -328,6 +364,14 @@ bool Search::Worker::iterative_deepening() {
         multiPV = std::max(multiPV, usize(4));
 
     multiPV = std::min(multiPV, rootMoves.size());
+
+    ClockPrior clockPrior;
+    rootPolicyScores.fill(INT16_MAX);
+
+    if (mainThread && limits.use_time_management() && !limits.movetime && !limits.depth
+        && !limits.nodes && !limits.infinite && !limits.mate && limits.searchmoves.empty()
+        && multiPV == 1 && !skill.enabled() && !tbConfig.rootInTB && rootMoves.size() >= 2)
+        clockPrior = clock_prior(rootPos, rootMoves, rootPolicyScores.data());
 
     int  searchAgainCounter = 0;
     u64  totalEffort        = 0;
@@ -638,9 +682,15 @@ bool Search::Worker::iterative_deepening() {
 
             auto elapsedTime = elapsed();
 
-            // Stop the search if we have exceeded totalTime or maximum time,
-            // or if we know that there are no better moves in the analysed line(s).
-            if (elapsedTime > std::min(totalTime, double(mainThread->tm.maximum()))
+            double stopTime = totalTime;
+            const bool stableEval = mainThread->bestPreviousAverageScore == VALUE_INFINITE
+                                      ? rootMoves[0].score >= mainThread->iterValue[iterIdx] - 15
+                                      : fallingEval <= 1.0;
+            if (rootDepth >= 8 && rootDepth - lastBestMoveDepth >= 3 && stableEval
+                && !mainThread->ponder && !is_decisive(rootMoves[0].score))
+                stopTime *= clockPrior.scale(rootMoves[0].pv[0]);
+
+            if (elapsedTime > std::min(stopTime, double(mainThread->tm.maximum()))
                 || rootMoves[multiPV - 1].score >= mate_in(3) || rootMoves[0].score == mated_in(2))
             {
                 // If we are allowed to ponder do not stop the search now but
@@ -1184,7 +1234,7 @@ moves_loop:  // When in check, search starts here
 
 
     MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
-                  &sharedHistory, ss->ply);
+                  &sharedHistory, ss->ply, rootNode && rootDepth == 1 ? rootPolicyScores.data() : nullptr);
 
     value = bestValue;
 
