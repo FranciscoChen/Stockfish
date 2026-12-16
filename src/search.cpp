@@ -1,0 +1,657 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Selection, backup and proof propagation adapt Lc0's classic search
+// (src/search/classic/search.cc); time management combines Stockfish's
+// optimum/maximum budget with Lc0's smart pruning.
+#include "search.h"
+
+#include <algorithm>
+#include <cmath>
+#include <iostream>
+#include <numeric>
+#include <sstream>
+
+#include "movegen.h"
+#include "params.h"
+#include "policy.h"
+#include "rootmove.h"
+#include "uci.h"
+
+#if defined(__x86_64__)
+    #include <immintrin.h>
+#endif
+
+namespace Stockfish {
+
+namespace {
+
+constexpr int         MaxTreeDepth = MAX_PLY - 40;  // leaves room for quiescence plies
+constexpr const char* StartFEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+
+void lock(Node& n) {
+    while (n.lock.exchange(true, std::memory_order_acquire))
+#if defined(__x86_64__)
+        _mm_pause();
+#else
+        ;
+#endif
+}
+void unlock(Node& n) { n.lock.store(false, std::memory_order_release); }
+
+// Lc0's mapping from expected score to centipawns.
+int to_cp(float q) {
+    q = std::clamp(q, -0.9999f, 0.9999f);
+    return std::clamp(int(std::lround(90 * std::tan(1.5637541897f * q))), -12000, 12000);
+}
+
+}  // namespace
+
+struct Engine::Worker {
+    explicit Worker(const Eval::NNUE::Network& net) :
+        leaf(net) {}
+    Position           pos;
+    Leaf               leaf;
+    std::vector<Move>  applied;  // moves on pos beyond the root
+    std::vector<Node*> path;     // root .. leaf of the current playout
+    std::vector<Move>  moves;    // the moves along path
+    std::thread        thread;
+};
+
+Engine::Engine() {
+    tree.resize(256);
+    set_position(StartFEN, {});
+}
+
+Engine::~Engine() {
+    stop();
+    wait();
+}
+
+void Engine::set_threads(int n) {
+    wait();
+    threadCount  = n;
+    workersStale = true;
+}
+
+void Engine::set_hash(int megabytes) {
+    wait();
+    tree.resize(megabytes);
+}
+
+bool Engine::load_network(const std::string& directory, const std::string& file) {
+    wait();
+    network.load(directory, file, evalFile);
+    workersStale = true;
+    const std::string wanted = file.empty() ? std::string(evalFile.defaultName) : file;
+    return evalFile.current && evalFile.current->string() == wanted;
+}
+
+void Engine::new_game() {
+    wait();
+    tree.clear();
+}
+
+bool Engine::set_position(const std::string& fen, const std::vector<std::string>& moves) {
+    wait();
+    if (game.set(fen, false).has_value())
+        return false;
+
+    const bool sameGame =
+      fen == gameFen && moves.size() >= gameMoves.size()
+      && std::equal(gameMoves.begin(), gameMoves.end(), moves.begin());
+    std::vector<Move> played;
+    for (usize i = 0; i < moves.size(); ++i)
+    {
+        const Move m = UCIEngine::to_move(game, moves[i]);
+        if (m == Move::none())
+            return false;
+        if (i >= gameMoves.size())
+            played.push_back(m);
+        game.do_move(m);
+    }
+    if (!sameGame || !tree.advance(played))
+        tree.clear();
+    gameFen   = fen;
+    gameMoves = moves;
+    return true;
+}
+
+void Engine::go(const Limits& l) {
+    wait();
+    limits        = l;
+    stopRequested = false;
+    stopWorkers   = false;
+    coordinator   = std::thread(&Engine::run, this);
+}
+
+void Engine::wait() {
+    if (coordinator.joinable())
+        coordinator.join();
+}
+
+void Engine::run() {
+    const MoveList<ALL> legal(game);
+    if (!legal.size())
+    {
+        sync_cout << "info depth 0 score " << (game.checkers() ? "mate 0" : "cp 0") << sync_endl;
+        while (limits.infinite && !stopRequested)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        sync_cout << "bestmove (none)" << sync_endl;
+        return;
+    }
+
+    // Root moves: searchmoves, then Syzygy DTZ ranking keeps only the best-ranked moves.
+    rootFilter.clear();
+    for (Move m : limits.searchmoves)
+        if (legal.contains(m))
+            rootFilter.push_back(m);
+    tbCardinality = std::min(tbOptions.probeLimit, Tablebases::MaxCardinality);
+    if (tbCardinality >= game.count<ALL_PIECES>() && !game.can_castle(ANY_CASTLING))
+    {
+        Search::RootMoves rootMoves;
+        for (Move m : rootFilter.empty() ? std::vector<Move>(legal.begin(), legal.end()) : rootFilter)
+            rootMoves.emplace_back(m);
+        const auto config = Tablebases::rank_root_moves(tbOptions, game, rootMoves, true);
+        if (config.rootInTB)
+        {
+            rootFilter.clear();
+            for (const auto& rm : rootMoves)
+                if (rm.tbRank == rootMoves[0].tbRank)
+                    rootFilter.push_back(rm.pv[0]);
+            tbCardinality = config.cardinality;
+        }
+    }
+    if (!rootFilter.empty() && tree.root().state != FRESH)
+        tree.clear();  // the root's edges must be rebuilt from the filter
+    instantMove = legal.size() == 1 ? *legal.begin() : rootFilter.size() == 1 ? rootFilter[0] : Move::none();
+
+    // Time budget.
+    const Color us = game.side_to_move();
+    optimum = maximum = 0;
+    if (limits.movetime)
+        optimum = maximum = std::max<TimePoint>(1, limits.movetime - param(MoveOverhead));
+    else if (limits.time[us])
+    {
+        const TimePoint t = limits.time[us], inc = limits.inc[us], overhead = param(MoveOverhead);
+        const int       mtg = limits.movestogo ? std::min(limits.movestogo, param(TimeMovesToGo))
+                                               : param(TimeMovesToGo);
+        const TimePoint avail = std::max<TimePoint>(1, t + inc * (mtg - 1) - overhead * (mtg + 1));
+        const TimePoint cap   = std::max<TimePoint>(1, limits.movestogo == 1 ? t - overhead : (t - overhead) * 2 / 5);
+        optimum = std::min(avail / mtg, cap);
+        maximum = std::min(optimum * param(TimeMaxRatio) / 100, cap);
+        optimum = std::max<TimePoint>(1, std::min(optimum, maximum));
+    }
+
+    if (instantMove && !limits.infinite)
+    {
+        sync_cout << "bestmove " << UCIEngine::move(instantMove) << sync_endl;
+        return;
+    }
+
+    if (workersStale || int(workers.size()) != threadCount)
+    {
+        workers.clear();
+        for (int i = 0; i < threadCount; ++i)
+            workers.push_back(std::make_unique<Worker>(network));
+        workersStale = false;
+    }
+
+    depthSum = playouts = tbHits = 0;
+    selDepth = 0;
+    for (auto& w : workers)
+        w->thread = std::thread(&Engine::work, this, std::ref(*w));
+
+    TimePoint lastReport = 0;
+    for (;;)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const TimePoint elapsed = now() - limits.start;
+        if (should_stop(elapsed))
+            break;
+        if (!silent && elapsed - lastReport >= 1000)
+        {
+            report();
+            lastReport = elapsed;
+        }
+    }
+    stopWorkers = true;
+    for (auto& w : workers)
+        w->thread.join();
+
+    if (silent)
+        return;
+    report();
+    const u32 best = best_child(tree.root());
+    Move      move = Move::none();
+    for (int i = 0; best && i < tree.root().numEdges; ++i)
+        if (tree.edges(tree.root())[i].child == best)
+            move = tree.edges(tree.root())[i].move;
+    sync_cout << "bestmove " << UCIEngine::move(move ? move : *legal.begin()) << sync_endl;
+}
+
+bool Engine::should_stop(TimePoint elapsed) {
+    if (stopRequested)
+        return true;
+    if (limits.infinite)
+        return false;
+    Node& root = tree.root();
+    if (stopWorkers || root.proven != UNPROVEN)
+        return true;
+    if (limits.nodes && playouts >= limits.nodes)
+        return true;
+    if (!optimum)
+        return false;
+    if (elapsed >= maximum)
+        return true;
+
+    // The two most visited root moves, and the best valued one.
+    u32   bestN = 0, secondN = 0, mostVisited = 0, bestValued = 0;
+    float bestQ = -2;
+    Edge* edges = tree.edges(root);
+    for (int i = 0; root.state == EXPANDED && i < root.numEdges; ++i)
+        if (const u32 c = edges[i].child)
+        {
+            const u32 n = tree.node(c).n;
+            if (n > bestN)
+                secondN = bestN, bestN = n, mostVisited = c;
+            else if (n > secondN)
+                secondN = n;
+        }
+    for (int i = 0; root.state == EXPANDED && i < root.numEdges; ++i)
+        if (const u32 c = edges[i].child; c && tree.node(c).n * 10 > bestN)
+            if (tree.node(c).q() > bestQ)
+                bestQ = tree.node(c).q(), bestValued = c;
+
+    // Past the optimum, keep going only while the most visited move is not the best valued.
+    if (elapsed >= optimum)
+        return mostVisited == bestValued;
+
+    // Lc0 smart pruning: stop once no other move can catch up in the remaining time.
+    if (param(SmartPruning) && elapsed > 0)
+    {
+        const double rate      = double(playouts) / elapsed;
+        const double remaining = rate * (optimum - elapsed) * 100 / param(SmartPruning);
+        if (bestN - secondN > remaining)
+            return true;
+    }
+    return false;
+}
+
+void Engine::work(Worker& w) {
+    w.pos.set(game.fen(), false);
+    w.pos.copy_state_infos(game);
+    w.leaf.reset();
+    w.applied.clear();
+
+    while (!stopWorkers)
+    {
+        if (!select(w))
+        {
+            std::this_thread::yield();
+            continue;
+        }
+
+        // Bring the board to the leaf, reusing the common prefix with the last playout.
+        usize common = 0;
+        while (common < w.applied.size() && common < w.moves.size() && w.applied[common] == w.moves[common])
+            ++common;
+        while (w.applied.size() > common)
+        {
+            w.leaf.undo_move(w.pos, w.applied.back());
+            w.applied.pop_back();
+        }
+        while (w.applied.size() < w.moves.size())
+        {
+            w.leaf.do_move(w.pos, w.moves[w.applied.size()]);
+            w.applied.push_back(w.moves[w.applied.size()]);
+        }
+
+        float x, d;
+        evaluate_leaf(w, x, d);
+        if (w.path.back()->proven != UNPROVEN)
+            prove_path(w);
+        backup(w, x, d);
+
+        ++playouts;
+        depthSum += w.moves.size();
+        for (int s = selDepth; int(w.moves.size()) > s && !selDepth.compare_exchange_weak(s, w.moves.size());)
+        {}
+        if (tree.full() || (limits.nodes && playouts >= limits.nodes)
+            || (!limits.infinite && tree.root().proven != UNPROVEN))
+            stopWorkers = true;
+    }
+}
+
+// Walks from the root to a leaf, marking the path in flight. Returns false on
+// a collision with another thread's unfinished expansion.
+bool Engine::select(Worker& w) {
+    w.path.clear();
+    w.moves.clear();
+    Node* node = &tree.root();
+    node->inFlight.fetch_add(1, std::memory_order_relaxed);
+    w.path.push_back(node);
+
+    for (;;)
+    {
+        if (node->proven != UNPROVEN)
+            return true;
+        u8 state = node->state.load(std::memory_order_acquire);
+        if (state == FRESH && node->state.compare_exchange_strong(state, EXPANDING))
+            return true;
+        if (state != EXPANDED)
+            break;
+        if (w.moves.size() >= MaxTreeDepth)
+            return true;
+
+        // PUCT with first-play urgency reduced by the policy mass already visited.
+        Edge*       edges   = tree.edges(*node);
+        const u32   n       = node->n.load(std::memory_order_relaxed);
+        const u32   visits  = std::max<u32>(1, n + node->inFlight.load(std::memory_order_relaxed) - 1);
+        const float base    = float(param(CPuctBase));
+        const float cpuct   = paramf(CPuct, 1000) + paramf(CPuctFactor, 1000) * std::log((n + base) / base);
+        const float puct    = cpuct * std::sqrt(float(visits));
+        float       visited = 0;
+        for (int i = 0; i < node->numEdges; ++i)
+        {
+            const u32 c = edges[i].child.load(std::memory_order_acquire);
+            if (!c)
+                break;
+            if (tree.node(c).n.load(std::memory_order_relaxed))
+                visited += edges[i].prior / 65535.0f;
+        }
+        const float fpu = -node->q() - paramf(FpuReduction, 1000) * std::sqrt(visited);
+
+        int   best      = 0;
+        float bestScore = -1e9f;
+        for (int i = 0; i < node->numEdges; ++i)
+        {
+            const float prior = edges[i].prior / 65535.0f;
+            const u32   c     = edges[i].child.load(std::memory_order_acquire);
+            if (!c)
+            {
+                // Unvisited edges are sorted by prior: only the first can win.
+                if (fpu + puct * prior > bestScore)
+                    best = i;
+                break;
+            }
+            const Node& child = tree.node(c);
+            const u8    proven = child.proven.load(std::memory_order_relaxed);
+            if (proven == PROVEN_WIN)
+            {
+                best = i;
+                break;
+            }
+            const u32   cn    = child.n.load(std::memory_order_relaxed);
+            const u32   cf    = child.inFlight.load(std::memory_order_relaxed);
+            const float q     = cn || proven ? child.q() : fpu;
+            const float score = q + puct * prior / (1 + cn + cf);
+            if (score > bestScore)
+                bestScore = score, best = i;
+        }
+
+        Edge& edge  = edges[best];
+        u32   child = edge.child.load(std::memory_order_acquire);
+        if (!child)
+        {
+            const u32 fresh = tree.new_node();
+            if (!fresh)
+            {
+                stopWorkers = true;
+                break;
+            }
+            child = edge.child.compare_exchange_strong(child, fresh) ? fresh : child;
+        }
+        node = &tree.node(child);
+        node->inFlight.fetch_add(1, std::memory_order_relaxed);
+        w.path.push_back(node);
+        w.moves.push_back(edge.move);
+    }
+
+    for (Node* p : w.path)
+        p->inFlight.fetch_sub(1, std::memory_order_relaxed);
+    return false;
+}
+
+// Values the leaf for the side that moved into it (x = win - loss, d = draw),
+// expanding it unless the result is already known.
+void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
+    Node&     leaf = *w.path.back();
+    Position& pos  = w.pos;
+    const int ply  = int(w.moves.size());
+
+    auto prove = [&](Proven result, bool pathDependent) {
+        leaf.pathDependent = pathDependent;
+        leaf.proven        = result;
+        leaf.state         = FRESH;  // re-expandable if tree reuse drops the proof
+        x                  = float(int(result) - 2);
+        d                  = result == PROVEN_DRAW;
+    };
+
+    if (const u8 p = leaf.proven)
+    {
+        x = float(int(p) - 2);
+        d = p == PROVEN_DRAW;
+        return;
+    }
+    if (leaf.state == EXPANDED)  // at the depth cap
+    {
+        const WDL v = w.leaf.evaluate(pos, ply);
+        x = -v.q(), d = v.d;
+        return;
+    }
+
+    if (ply > 0 && pos.is_draw(ply))
+        return prove(PROVEN_DRAW, true);
+
+    Move  list[MAX_MOVES];
+    int   count = int(generate<ALL>(pos, list) - list);
+    if (!count)
+        return prove(pos.checkers() ? PROVEN_WIN : PROVEN_DRAW, false);
+
+    if (ply > 0 && tbCardinality >= popcount(pos.pieces()) && !pos.rule50_count()
+        && !pos.can_castle(ANY_CASTLING))
+    {
+        Tablebases::ProbeState state;
+        const int wdl = Tablebases::probe_wdl(pos, &state);
+        if (state != Tablebases::FAIL)
+        {
+            ++tbHits;
+            // Cursed wins and blessed losses are draws under the 50-move rule.
+            const int v = tbOptions.rule50 ? (wdl > 1) - (wdl < -1) : (wdl > 0) - (wdl < 0);
+            return prove(v > 0 ? PROVEN_LOSS : v < 0 ? PROVEN_WIN : PROVEN_DRAW, false);
+        }
+    }
+
+    if (ply == 0 && !rootFilter.empty())
+        count = int(std::remove_if(list, list + count,
+                                   [&](Move m) {
+                                       return std::find(rootFilter.begin(), rootFilter.end(), m)
+                                           == rootFilter.end();
+                                   })
+                    - list);
+
+    float priors[MAX_MOVES];
+    policy_priors(pos, list, count, priors);
+    int order[MAX_MOVES];
+    std::iota(order, order + count, 0);
+    std::stable_sort(order, order + count, [&](int a, int b) { return priors[a] > priors[b]; });
+
+    const WDL v = w.leaf.evaluate(pos, ply);
+    x = -v.q(), d = v.d;
+
+    const u32 offset = tree.new_edges(count);
+    if (!offset)
+    {
+        stopWorkers = true;
+        leaf.state  = FRESH;
+        return;
+    }
+    leaf.edges  = offset;
+    Edge* edges = tree.edges(leaf);
+    for (int i = 0; i < count; ++i)
+    {
+        edges[i].move  = list[order[i]];
+        edges[i].prior = u16(std::clamp(std::lround(priors[order[i]] * 65535), 1L, 65535L));
+        edges[i].child.store(0, std::memory_order_relaxed);
+    }
+    leaf.numEdges = u8(count);
+    leaf.state.store(EXPANDED, std::memory_order_release);
+}
+
+// After the leaf is proven, proves its ancestors where the children allow:
+// one winning reply proves a loss for the mover; all children proven gives the best.
+void Engine::prove_path(Worker& w) {
+    for (int i = int(w.path.size()) - 2; i >= 0; --i)
+    {
+        Node& p = *w.path[i];
+        if (p.proven != UNPROVEN)
+            continue;
+        if (p.state != EXPANDED)
+            return;
+        Edge* edges = tree.edges(p);
+        int   best  = -2;
+        bool  all = true, pathDependent = false, won = false;
+        for (int k = 0; k < p.numEdges && !won; ++k)
+        {
+            const u32 c = edges[k].child;
+            const u8  r = c ? tree.node(c).proven.load() : u8(UNPROVEN);
+            if (r == UNPROVEN)
+            {
+                all = false;
+                continue;
+            }
+            const int v = int(r) - 2;  // for the side to move at p
+            if (v == 1)
+                won = true, pathDependent = tree.node(c).pathDependent;
+            else
+                best = std::max(best, v), pathDependent |= tree.node(c).pathDependent;
+        }
+        if (!won && !all)
+            return;
+        p.pathDependent = pathDependent;
+        p.proven        = won ? PROVEN_LOSS : Proven(2 - best);
+    }
+}
+
+void Engine::backup(Worker& w, float x, float d) {
+    for (int i = int(w.path.size()) - 1; i >= 0; --i, x = -x)
+    {
+        Node& n = *w.path[i];
+        lock(n);
+        const u32    visits = n.n.load(std::memory_order_relaxed) + 1;
+        const double wl     = n.wl.load(std::memory_order_relaxed);
+        const float  dr     = n.d.load(std::memory_order_relaxed);
+        n.wl.store(wl + (x - wl) / visits, std::memory_order_relaxed);
+        n.d.store(dr + (d - dr) / visits, std::memory_order_relaxed);
+        n.n.store(visits, std::memory_order_release);
+        n.inFlight.fetch_sub(1, std::memory_order_relaxed);
+        unlock(n);
+    }
+}
+
+// Proven wins first, proven losses last, otherwise most visits, then value.
+u32 Engine::best_child(Node& node) {
+    u32   best = 0;
+    auto  rank = [&](u32 c) {
+        const Node& n = tree.node(c);
+        const int   p = n.proven == PROVEN_WIN ? 2 : n.proven == PROVEN_LOSS ? 0 : 1;
+        return std::make_tuple(p, n.n.load(), n.q());
+    };
+    Edge* edges = tree.edges(node);
+    for (int i = 0; node.state == EXPANDED && i < node.numEdges; ++i)
+        if (const u32 c = edges[i].child; c && (tree.node(c).n || tree.node(c).proven))
+            if (!best || rank(c) > rank(best))
+                best = c;
+    return best;
+}
+
+void Engine::report() {
+    Node&     root = tree.root();
+    const u32 best = best_child(root);
+    if (!best)
+        return;
+
+    std::string pv;
+    int         length = 0;
+    for (Node* n = &root; n->state == EXPANDED;)
+    {
+        const u32 c = best_child(*n);
+        if (!c)
+            break;
+        Edge* edges = tree.edges(*n);
+        for (int i = 0; i < n->numEdges; ++i)
+            if (edges[i].child == c)
+                pv += " " + UCIEngine::move(edges[i].move);
+        ++length;
+        n = &tree.node(c);
+    }
+
+    const Node&     b       = tree.node(best);
+    const float     q       = b.q();
+    const float     dr      = b.proven ? float(b.proven == PROVEN_DRAW) : b.d.load();
+    const int       w       = std::clamp(int(std::lround(500 * (1 + q - dr))), 0, 1000);
+    const int       l       = std::clamp(int(std::lround(500 * (1 - q - dr))), 0, 1000 - w);
+    const TimePoint elapsed = std::max<TimePoint>(1, now() - limits.start);
+    const u64       count   = std::max<u64>(1, playouts);
+
+    std::ostringstream score;
+    if (b.proven == PROVEN_WIN)
+        score << "mate " << (length + 1) / 2;
+    else if (b.proven == PROVEN_LOSS)
+        score << "mate -" << length / 2;
+    else
+        score << "cp " << to_cp(q);
+
+    sync_cout << "info depth " << std::max<u64>(1, depthSum / count) << " seldepth " << selDepth
+              << " time " << elapsed << " nodes " << root.n << " nps " << playouts * 1000 / elapsed
+              << " tbhits " << tbHits << " score " << score.str() << " wdl " << w << " "
+              << 1000 - w - l << " " << l << " pv" << pv << sync_endl;
+}
+
+void Engine::bench(int nodes) {
+    static const char* fens[] = {
+      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+      "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 10",
+      "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 11",
+      "4rrk1/pp1n3p/3q2pQ/2p1pb2/2PP4/2P3N1/P2B2PP/4RRK1 b - - 7 19",
+      "rq3rk1/ppp2ppp/1bnpb3/3N2B1/3NP3/7P/PPPQ1PP1/2KR3R w - - 7 14",
+      "r1bq1r1k/1pp1n1pp/1p1p4/4p2Q/4Pp2/1BNP4/PPP2PPP/3R1RK1 w - - 2 14",
+      "r3r1k1/2p2ppp/p1p1bn2/8/1q2P3/2NPQN2/PPP3PP/R4RK1 b - - 2 15",
+      "6k1/6p1/6Pp/ppp5/3pn2P/1P3K2/1PP2P2/3N4 b - - 0 1",
+      "3b4/5kp1/1p1p1p1p/pP1PpP1P/P1P1P3/3KN3/8/8 w - - 0 1",
+      "2K5/p7/7P/5pR1/8/5k2/r7/8 w - - 0 1",
+      "8/6pk/1p6/8/PP3p1p/5P2/4KP1q/3Q4 w - - 0 1",
+      "7k/3p2pp/4q3/8/4Q3/5Kp1/P6b/8 w - - 0 1",
+    };
+    silent              = true;
+    u64       total     = 0, signature = 0, qnodes = 0;
+    TimePoint elapsed   = 0;
+    for (const char* fen : fens)
+    {
+        set_position(fen, {});
+        new_game();
+        Limits l;
+        l.nodes = u64(nodes);
+        l.start = now();
+        go(l);
+        wait();
+        elapsed += now() - l.start;
+        total += playouts;
+        const u32 best = best_child(tree.root());
+        for (int i = 0; best && i < tree.root().numEdges; ++i)
+            if (tree.edges(tree.root())[i].child == best)
+                signature = signature * 31 + tree.edges(tree.root())[i].move.raw();
+        signature = signature * 31 + tree.root().n;
+    }
+    for (auto& w : workers)
+        qnodes += w->leaf.qnodes;
+    silent = false;
+    set_position(StartFEN, {});
+    new_game();
+    std::cerr << "\n==========================="
+              << "\nTotal time (ms) : " << elapsed << "\nPlayouts searched  : " << total
+              << "\nQsearch nodes   : " << qnodes << "\nPlayouts/second    : "
+              << total * 1000 / std::max<TimePoint>(1, elapsed) << "\nSignature       : " << signature
+              << std::endl;
+}
+
+}  // namespace Stockfish

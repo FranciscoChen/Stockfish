@@ -26,7 +26,6 @@
 
 namespace Stockfish {
 class Position;
-class OptionsMap;
 
 using Depth = int;
 
@@ -37,6 +36,12 @@ using RootMoves = std::vector<RootMove>;
 }
 
 namespace Stockfish::Tablebases {
+
+struct Options {
+    bool  rule50     = true;
+    Depth probeDepth = 1;
+    int   probeLimit = 7;
+};
 
 struct Config {
     int   cardinality = 0;
@@ -74,7 +79,7 @@ bool     root_probe(Position&                    pos,
                     const std::function<bool()>& time_abort);
 bool     root_probe_wdl(Position& pos, Search::RootMoves& rootMoves, bool rule50);
 Config   rank_root_moves(
-    const OptionsMap&            options,
+    const Options&               options,
     Position&                    pos,
     Search::RootMoves&           rootMoves,
     bool                         rankDTZ    = false,

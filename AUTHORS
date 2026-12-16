@@ -1,0 +1,15 @@
+chessil is built on the work of these projects. Their authors are listed in
+the files named here; chessil's own changes are by the chessil developers.
+
+Stockfish (GPL-3.0-or-later), AUTHORS.stockfish
+  Board representation, legal move generation, NNUE evaluation and network,
+  Syzygy tablebase probing, the cp -> WDL model.
+
+Leela Chess Zero (GPL-3.0-or-later), AUTHORS.lc0
+  Monte Carlo tree search: PUCT selection, first-play-urgency reduction,
+  proven-result propagation, smart pruning, tree reuse. The BT4 network whose
+  policy the quiet-move table distills.
+
+Gigantua by Daniel Infuehr (GPL-3.0), https://github.com/Gigantua/Gigantua
+  Legal-only move generation with check and pin masks, which Stockfish's
+  generator used here follows.
