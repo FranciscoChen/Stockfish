@@ -37,6 +37,7 @@
 #include "evaluate.h"
 #include "history.h"
 #include "misc.h"
+#include "tune.h"
 #include "movegen.h"
 #include "movepick.h"
 #include "nnue/network.h"
@@ -70,6 +71,13 @@ using namespace Search;
 
 namespace {
 
+// Soft time limit scales, in thousandths, for a stable best move that is the
+// table's clear first choice or among its top three
+int ClockFirst = 880;
+int ClockTop   = 950;
+TUNE(SetRange(700, 1000), ClockFirst);
+TUNE(SetRange(800, 1000), ClockTop);
+
 struct ClockPrior {
     Move first = Move::none(), second = Move::none(), third = Move::none();
 
@@ -77,17 +85,20 @@ struct ClockPrior {
 
     double scale(Move m) const {
         if (m == first && clearFirst)
-            return 0.88;
-        return m == first || m == second || m == third ? 0.95 : 1.0;
+            return ClockFirst / 1000.0;
+        return m == first || m == second || m == third ? ClockTop / 1000.0 : 1.0;
     }
 };
 
 // Reduction change per logit of the quiet policy prior, and its bound
-constexpr int PriorLmrWeight = 12;
-constexpr int PriorLmrCap    = 1024;
+int PriorLmrWeight = 12;
+int PriorLmrCap    = 1024;
+TUNE(SetRange(0, 48), PriorLmrWeight);
+TUNE(SetRange(0, 3072), PriorLmrCap);
 
 // Reduction relief for late root quiets in the policy's top three
-constexpr int RootPriorLmr       = 512;
+int           RootPriorLmr       = 512;
+TUNE(SetRange(0, 2048), RootPriorLmr);
 constexpr int RootPriorMoveCount = 3;
 
 // Scores the root moves with the quiet policy table, caches the scores for

@@ -25,6 +25,7 @@
 
 #include "bitboard.h"
 #include "misc.h"
+#include "tune.h"
 #include "position.h"
 #include "qptable.h"
 
@@ -32,9 +33,12 @@ namespace Stockfish {
 
 // Quiet policy prior in interior move ordering: bonus per logit above the
 // node's mean logit, its bound, and the minimum depth that uses it
-constexpr int PriorWeight = 96;
-constexpr int PriorCap    = 8192;
-constexpr int PriorDepth  = 3;
+int PriorWeight = 96;
+int PriorCap    = 8192;
+int PriorDepth  = 3;
+TUNE(SetRange(0, 256), PriorWeight);
+TUNE(SetRange(1024, 16384), PriorCap);
+TUNE(SetRange(1, 8), PriorDepth);
 
 enum Stages : i8 {
     TT,
