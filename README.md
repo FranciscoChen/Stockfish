@@ -7,8 +7,10 @@ A CPU Monte Carlo tree search chess engine.
 - **Leaf value**: a Stockfish NNUE quiescence search, mapped to win/draw/loss by
   Stockfish's fitted WDL model. The quiescence search resolves the tactics that
   a cheap prior misses.
-- **Prior**: a BT4-distilled additive table for quiet moves (five int8 lookups
-  per move), and SEE and victim value for captures and promotions.
+- **Prior**: a BT4-distilled additive table (222 KiB, six int8 lookups per
+  move) covering every legal move. Its features come from attack maps the
+  position already holds; `tools/policy_train.cpp` trains it with the same
+  feature code, and `tools/export_policy.py` writes `src/policy_weights.h`.
 - **Endgames**: Syzygy WDL in the tree, DTZ ranking at the root.
 
 ## Build
