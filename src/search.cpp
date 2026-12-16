@@ -570,8 +570,8 @@ void Engine::report() {
     if (!best)
         return;
 
-    std::string pv;
-    int         length = 0;
+    std::string       pv;
+    std::vector<Move> line;
     for (Node* n = &root; n->state == EXPANDED;)
     {
         const u32 c = best_child(*n);
@@ -580,8 +580,10 @@ void Engine::report() {
         Edge* edges = tree.edges(*n);
         for (int i = 0; i < n->numEdges; ++i)
             if (edges[i].child == c)
+            {
                 pv += " " + UCIEngine::move(edges[i].move);
-        ++length;
+                line.push_back(edges[i].move);
+            }
         n = &tree.node(c);
     }
 
@@ -593,11 +595,22 @@ void Engine::report() {
     const TimePoint elapsed = std::max<TimePoint>(1, now() - limits.start);
     const u64       count   = std::max<u64>(1, playouts);
 
+    // A proven line is a mate only if it ends in checkmate; otherwise a tablebase result.
     std::ostringstream score;
-    if (b.proven == PROVEN_WIN)
-        score << "mate " << (length + 1) / 2;
-    else if (b.proven == PROVEN_LOSS)
-        score << "mate -" << length / 2;
+    if (b.proven == PROVEN_WIN || b.proven == PROVEN_LOSS)
+    {
+        auto end = std::make_unique<Position>();
+        end->set(game.fen(), false);
+        end->copy_state_infos(game);
+        for (Move m : line)
+            end->do_move(m);
+        const int  plies = int(line.size());
+        const bool mate  = end->checkers() && !MoveList<ALL>(*end).size();
+        if (mate)
+            score << "mate " << (b.proven == PROVEN_WIN ? (plies + 1) / 2 : -(plies / 2));
+        else
+            score << "cp " << (b.proven == PROVEN_WIN ? 20000 - plies : plies - 20000);
+    }
     else
         score << "cp " << to_cp(q);
 
