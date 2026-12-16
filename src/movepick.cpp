@@ -18,6 +18,7 @@
 
 #include "movepick.h"
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>  // IWYU pragma: keep
 #include <limits>
@@ -25,8 +26,15 @@
 #include "bitboard.h"
 #include "misc.h"
 #include "position.h"
+#include "qptable.h"
 
 namespace Stockfish {
+
+// Quiet policy prior in interior move ordering: bonus per logit above the
+// node's mean logit, its bound, and the minimum depth that uses it
+constexpr int PriorWeight = 96;
+constexpr int PriorCap    = 8192;
+constexpr int PriorDepth  = 3;
 
 enum Stages : i8 {
     TT,
@@ -202,7 +210,90 @@ void partial_insertion_sort(ExtMove* begin, ExtMove* end, int limit) {
         }
 }
 
+void order_root_quiets(const Position& pos, ExtMove* first, ExtMove* end, Move ttMove,
+                       const i16* rootScores) {
+    constexpr int Min = -4096, Max = 8192;
+    if (end - first < 2)
+        return;
+
+    int leader = std::numeric_limits<int>::min();
+    for (auto* m = first; m != end; ++m)
+        if (*m != ttMove)
+            leader = std::max(leader, m->value);
+
+    const int floor = leader - (Max - Min);
+    ExtMove* candidates[MAX_MOVES];
+    int count = 0;
+    for (auto* m = first; m != end; ++m)
+        if (*m != ttMove && m->type_of() == NORMAL && m->value > floor)
+            candidates[count++] = m;
+
+    if (count < 2)
+        return;
+
+    QuietPrior score;
+    score.init(pos);
+    int logits[MAX_MOVES], sum = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const Move m = *candidates[i];
+        const int cached = rootScores[m.raw()];
+        logits[i] = 1024 * (cached == INT16_MAX ? score(m) : cached);
+        sum += logits[i];
+    }
+
+    const int mean = sum / count;
+    for (int i = 0; i < count; ++i)
+        candidates[i]->value += std::clamp((logits[i] - mean) / 16, Min, Max);
+}
+
 }  // namespace
+
+void QuietPrior::init(const Position& p) {
+    pos   = &p;
+    us    = p.side_to_move();
+    flip  = us == WHITE ? 0 : 56;
+    phase = (p.count<ALL_PIECES>() - 1) / 8;
+    king  = 384 * (int(p.square<KING>(~us)) ^ flip);
+
+    const Bitboard own = p.pieces(us, PAWN);
+    cover   = us == WHITE ? pawn_attacks_bb<WHITE>(own) : pawn_attacks_bb<BLACK>(own);
+    pawns   = p.threats_by(PAWN);
+    knights = p.threats_by(KNIGHT);
+    bishops = p.threats_by(BISHOP);
+    rooks   = p.threats_by(ROOK);
+    queens  = p.threats_by(QUEEN);
+}
+
+int QuietPrior::operator()(Move m) const {
+    using namespace qptable;
+    auto risk = [&](Square s) {
+        return bool(pawns & s) + 2 * bool(cover & s) + 4 * bool(knights & s)
+             + 8 * bool(bishops & s) + 16 * bool(rooks & s) + 32 * bool(queens & s);
+    };
+    const Square to    = m.type_of() == CASTLING
+                         ? relative_square(us, m.to_sq() > m.from_sq() ? SQ_G1 : SQ_C1)
+                         : m.to_sq();
+    const int    piece = type_of(pos->moved_piece(m)) - PAWN;
+    const int    src   = 64 * piece + (int(m.from_sq()) ^ flip);
+    const int    t = int(to) ^ flip, dst = 64 * piece + t;
+    const int    a = risk(m.from_sq()), b = risk(to);
+    const int    danger = (a & 3) + 4 * bool(a & 60);
+    return MovePhase[64 * (384 * phase + src) + t] + TheirKingTo[king + dst]
+         + RiskFrom[64 * src + a] + RiskTo[64 * dst + b]
+         + Transition[512 * (6 * phase + piece) + 64 * danger + b];
+}
+
+void score_root_moves(const Position& pos, ExtMove* first, ExtMove* end, i16* scores) {
+    QuietPrior score;
+    score.init(pos);
+    for (auto* m = first; m != end; ++m)
+    {
+        m->value = score(*m);
+        if (m->type_of() == NORMAL)
+            scores[m->raw()] = i16(m->value);
+    }
+}
 
 
 // Constructors of the MovePicker class. As arguments, we pass information
@@ -218,13 +309,15 @@ MovePicker::MovePicker(const Position&              p,
                        const CapturePieceToHistory* cph,
                        const PieceToHistory**       ch,
                        const SharedHistories*       sh,
-                       int                          pl) :
+                       int                          pl,
+                       const i16*                   scores) :
     pos(p),
     mainHistory(mh),
     lowPlyHistory(lph),
     captureHistory(cph),
     continuationHistory(ch),
     sharedHistory(sh),
+    rootScores(scores),
     ttMove(ttm),
     depth(d),
     ply(pl) {
@@ -284,6 +377,17 @@ ExtMove* MovePicker::generate_and_score() {
     const auto* lph =
       Type == QUIETS && ply < LOW_PLY_HISTORY_SIZE ? &(*lowPlyHistory)[ply] : nullptr;
 
+    // Quiet policy prior, except where the root ordering applies it instead
+    [[maybe_unused]] int  logits[MAX_MOVES];
+    [[maybe_unused]] int  priorSum = 0;
+    [[maybe_unused]] bool usePrior = false;
+    if constexpr (Type == QUIETS)
+    {
+        usePrior = !rootScores && depth >= PriorDepth && ml.size() > 1;
+        if (usePrior)
+            prior.init(pos);
+    }
+
     ExtMove* it = cur;
     for (const Move move : ml)
     {
@@ -326,6 +430,9 @@ ExtMove* MovePicker::generate_and_score() {
                 value += 16384;
 
             m.value = value;
+
+            if (usePrior)
+                priorSum += logits[it - 1 - cur] = prior(m);
         }
 
         else  // Type == EVASIONS
@@ -336,6 +443,19 @@ ExtMove* MovePicker::generate_and_score() {
                 m.value = (*mainHist)[m.raw()] + (*ch0)[pc][to];
         }
     }
+
+    if constexpr (Type == QUIETS)
+        if (usePrior)
+        {
+            // Center the logits so that the prior only reorders the quiets
+            const int n = int(it - cur);
+            priorMean   = priorSum / n;
+            priorReady  = true;
+            for (int i = 0; i < n; ++i)
+                cur[i].value +=
+                  std::clamp((logits[i] - priorMean) * PriorWeight, -PriorCap, PriorCap);
+        }
+
     return it;
 }
 
@@ -395,6 +515,9 @@ dispatch:
             cur    = endBadMoves;
             endCur = generate_and_score<QUIETS>();
 
+            if (rootScores)
+                order_root_quiets(pos, cur, endCur, ttMove, rootScores);
+
             partial_insertion_sort(cur, endCur, -3560 * depth);
 
             stage = GOOD_QUIET;
@@ -430,6 +553,9 @@ dispatch:
         sf_unreachable();
     }
 }
+
+// The prior's logit for a generated quiet relative to the node's mean, or zero
+int MovePicker::prior_score(Move m) const { return priorReady ? prior(m) - priorMean : 0; }
 
 void MovePicker::skip_quiet_moves() {
     skipQuiets = true;

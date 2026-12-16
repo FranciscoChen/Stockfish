@@ -30,6 +30,23 @@ class Position;
 
 enum Stages : i8;
 
+void score_root_moves(const Position&, ExtMove*, ExtMove*, i16*);
+
+// Quiet move prior distilled from Leela's policy into five small tables.
+// init() builds the position-dependent part once per node; each move then
+// costs five table lookups. Scores are logits in integer units.
+class QuietPrior {
+   public:
+    void init(const Position& p);
+    int  operator()(Move m) const;
+
+   private:
+    const Position* pos;
+    Bitboard        pawns, cover, knights, bishops, rooks, queens;
+    Color           us;
+    int             flip, phase, king;
+};
+
 // The MovePicker class is used to pick one legal move at a time from the
 // current position. The most important method is next_move(), which emits one
 // new legal move on every call, until there are no moves left, when
@@ -49,10 +66,12 @@ class MovePicker {
                const CapturePieceToHistory*,
                const PieceToHistory**,
                const SharedHistories*,
-               int);
+               int,
+               const i16* = nullptr);
     MovePicker(const Position&, Move, int, const CapturePieceToHistory*);
     Move next_move();
     void skip_quiet_moves();
+    int  prior_score(Move m) const;
 
    private:
     template<typename Pred>
@@ -66,6 +85,10 @@ class MovePicker {
     const CapturePieceToHistory* captureHistory;
     const PieceToHistory**       continuationHistory;
     const SharedHistories*       sharedHistory;
+    const i16*                   rootScores;
+    QuietPrior                   prior;
+    int                          priorMean;
+    bool                         priorReady = false;
     Move                         ttMove;
     ExtMove *                    cur, *endCur, *endBadCaptures, *endBadMoves;
     Stages                       stage;

@@ -70,6 +70,55 @@ using namespace Search;
 
 namespace {
 
+struct ClockPrior {
+    Move first = Move::none(), second = Move::none(), third = Move::none();
+
+    bool clearFirst = false;
+
+    double scale(Move m) const {
+        if (m == first && clearFirst)
+            return 0.88;
+        return m == first || m == second || m == third ? 0.95 : 1.0;
+    }
+};
+
+// Reduction change per logit of the quiet policy prior, and its bound
+constexpr int PriorLmrWeight = 12;
+constexpr int PriorLmrCap    = 1024;
+
+// Reduction relief for late root quiets in the policy's top three
+constexpr int RootPriorLmr       = 512;
+constexpr int RootPriorMoveCount = 3;
+
+// Scores the root moves with the quiet policy table, caches the scores for
+// root move ordering and returns the moves ranked by their scores.
+int rank_root_moves(const Position& pos, const RootMoves& moves, i16* scores, ExtMove* ranked) {
+    auto* end = ranked;
+    for (const auto& rm : moves)
+        *end++ = rm.pv[0];
+
+    score_root_moves(pos, ranked, end, scores);
+
+    std::stable_sort(ranked, end,
+                     [](const ExtMove& a, const ExtMove& b) { return a.value > b.value; });
+    return int(end - ranked);
+}
+
+ClockPrior clock_prior(const Position& pos, const ExtMove* ranked, int count) {
+    auto quiet = [&](Move m) { return m.type_of() == NORMAL && !pos.capture(m) ? m : Move::none(); };
+    ClockPrior prior;
+    prior.clearFirst = ranked[0].value - ranked[1].value >= 16;
+    const bool clearThree = count >= 4 && ranked[2].value > ranked[3].value;
+    if (prior.clearFirst || clearThree)
+        prior.first = quiet(ranked[0]);
+    if (clearThree)
+    {
+        prior.second = quiet(ranked[1]);
+        prior.third  = quiet(ranked[2]);
+    }
+    return prior;
+}
+
 constexpr u64 NODES_LIMIT_OUTPUT = 10'000'000;
 
 constexpr int SEARCHEDLIST_CAPACITY = 32;
@@ -328,6 +377,24 @@ bool Search::Worker::iterative_deepening() {
         multiPV = std::max(multiPV, usize(4));
 
     multiPV = std::min(multiPV, rootMoves.size());
+
+    ClockPrior clockPrior;
+    ExtMove    ranked[MAX_MOVES];
+    rootPolicyScores.fill(INT16_MAX);
+    rootPolicyTop.fill(Move::none());
+
+    const int rankedCount =
+      rank_root_moves(rootPos, rootMoves, rootPolicyScores.data(), ranked);
+
+    // The table was trained on ordinary quiets: keep the three best of them
+    for (int i = 0, n = 0; i < rankedCount && n < 3; ++i)
+        if (ranked[i].type_of() == NORMAL && !rootPos.capture(ranked[i]))
+            rootPolicyTop[n++] = ranked[i];
+
+    if (mainThread && limits.use_time_management() && !limits.movetime && !limits.depth
+        && !limits.nodes && !limits.infinite && !limits.mate && limits.searchmoves.empty()
+        && multiPV == 1 && !skill.enabled() && !tbConfig.rootInTB && rankedCount >= 2)
+        clockPrior = clock_prior(rootPos, ranked, rankedCount);
 
     int  searchAgainCounter = 0;
     u64  totalEffort        = 0;
@@ -638,9 +705,15 @@ bool Search::Worker::iterative_deepening() {
 
             auto elapsedTime = elapsed();
 
-            // Stop the search if we have exceeded totalTime or maximum time,
-            // or if we know that there are no better moves in the analysed line(s).
-            if (elapsedTime > std::min(totalTime, double(mainThread->tm.maximum()))
+            double stopTime = totalTime;
+            const bool stableEval = mainThread->bestPreviousAverageScore == VALUE_INFINITE
+                                      ? rootMoves[0].score >= mainThread->iterValue[iterIdx] - 15
+                                      : fallingEval <= 1.0;
+            if (rootDepth >= 8 && rootDepth - lastBestMoveDepth >= 3 && stableEval
+                && !mainThread->ponder && !is_decisive(rootMoves[0].score))
+                stopTime *= clockPrior.scale(rootMoves[0].pv[0]);
+
+            if (elapsedTime > std::min(stopTime, double(mainThread->tm.maximum()))
                 || rootMoves[multiPV - 1].score >= mate_in(3) || rootMoves[0].score == mated_in(2))
             {
                 // If we are allowed to ponder do not stop the search now but
@@ -1184,7 +1257,7 @@ moves_loop:  // When in check, search starts here
 
 
     MovePicker mp(pos, ttData.move, depth, &mainHistory, &lowPlyHistory, &captureHistory, contHist,
-                  &sharedHistory, ss->ply);
+                  &sharedHistory, ss->ply, rootNode && rootDepth == 1 ? rootPolicyScores.data() : nullptr);
 
     value = bestValue;
 
@@ -1376,6 +1449,10 @@ moves_loop:  // When in check, search starts here
 
         u64 nodeCount = rootNode ? u64(nodes) : 0;
 
+        // The quiet policy prior, read before the move changes the position
+        const int priorScore =
+          !capture && depth >= 2 && moveCount > 1 ? mp.prior_score(move) : 0;
+
         // Step 17. Make the move
         do_move(pos, move, givesCheck, capture, *ss);
 
@@ -1424,6 +1501,15 @@ moves_loop:  // When in check, search starts here
 
             // Decrease/increase reduction for moves with a good/bad history
             r -= ss->statScore * 429 / 4096;
+
+            // Decrease/increase reduction for quiets the policy prior likes/dislikes
+            r -= std::clamp(priorScore * PriorLmrWeight, -PriorLmrCap, PriorLmrCap);
+
+            // Decrease reduction for late root quiets favored by the policy table
+            if (rootNode && !capture && moveCount >= RootPriorMoveCount
+                && std::find(rootPolicyTop.begin(), rootPolicyTop.end(), move)
+                     != rootPolicyTop.end())
+                r -= RootPriorLmr;
 
             if (!capture && !is_decisive(alpha))
                 r += 3 * std::clamp(alpha - eval, -64, 96);

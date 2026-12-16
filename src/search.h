@@ -380,6 +380,8 @@ class Worker {
     int                selDepth, nmpMinPly;
 
     Position  rootPos;
+    std::array<i16, 64 * 64> rootPolicyScores;
+    std::array<Move, 3>      rootPolicyTop;
     RootMoves rootMoves;
     Depth     rootDepth;
     bool      seekMate = false;
