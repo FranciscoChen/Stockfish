@@ -25,6 +25,7 @@ namespace Stockfish {
 namespace {
 
 constexpr int         MaxTreeDepth = MAX_PLY - 40;  // leaves room for quiescence plies
+constexpr double      PruneKeep    = 0.85;           // share of the hash a full tree is pruned to
 constexpr const char* StartFEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 void lock(Node& n) {
@@ -120,6 +121,7 @@ void Engine::go(const Limits& l) {
     limits        = l;
     stopRequested = false;
     stopWorkers   = false;
+    treeFull      = false;
     coordinator   = std::thread(&Engine::run, this);
 }
 
@@ -197,8 +199,18 @@ void Engine::run() {
 
     depthSum = playouts = tbHits = 0;
     selDepth = 0;
-    for (auto& w : workers)
-        w->thread = std::thread(&Engine::work, this, std::ref(*w));
+    bool running = false;
+    auto start   = [&] {
+        for (auto& w : workers)
+            w->thread = std::thread(&Engine::work, this, std::ref(*w));
+        running = true;
+    };
+    auto join = [&] {
+        for (auto& w : workers)
+            w->thread.join();
+        running = false;
+    };
+    start();
 
     TimePoint lastReport = 0;
     for (;;)
@@ -207,6 +219,19 @@ void Engine::run() {
         const TimePoint elapsed = now() - limits.start;
         if (should_stop(elapsed))
             break;
+        if (treeFull && running)
+        {
+            // Workers leave between playouts; prune the coldest subtrees and go on.
+            join();
+            const u32 threshold = tree.prune(PruneKeep);
+            if (!silent)
+                sync_cout << "info string hash full: dropped subtrees below " << threshold
+                          << " visits, " << tree.size() * 100 / tree.capacity() << "% in use" << sync_endl;
+            if (tree.full())  // nothing left to free: stop as before pruning existed
+                stopWorkers = true;
+            else
+                treeFull = false, start();
+        }
         if (!silent && elapsed - lastReport >= 1000)
         {
             report();
@@ -214,8 +239,9 @@ void Engine::run() {
         }
     }
     stopWorkers = true;
-    for (auto& w : workers)
-        w->thread.join();
+    if (running)
+        join();
+    treeFull = false;
 
     if (silent)
         return;
@@ -282,7 +308,7 @@ void Engine::work(Worker& w) {
     w.leaf.reset();
     w.applied.clear();
 
-    while (!stopWorkers)
+    while (!stopWorkers && !treeFull)
     {
         if (!select(w))
         {
@@ -315,8 +341,9 @@ void Engine::work(Worker& w) {
         depthSum += w.moves.size();
         for (int s = selDepth; int(w.moves.size()) > s && !selDepth.compare_exchange_weak(s, w.moves.size());)
         {}
-        if (tree.full() || (limits.nodes && playouts >= limits.nodes)
-            || (!limits.infinite && tree.root().proven != UNPROVEN))
+        if (tree.full())
+            treeFull = true;
+        if ((limits.nodes && playouts >= limits.nodes) || (!limits.infinite && tree.root().proven != UNPROVEN))
             stopWorkers = true;
     }
 }
@@ -395,7 +422,7 @@ bool Engine::select(Worker& w) {
             const u32 fresh = tree.new_node();
             if (!fresh)
             {
-                stopWorkers = true;
+                treeFull = true;
                 break;
             }
             child = edge.child.compare_exchange_strong(child, fresh) ? fresh : child;
@@ -489,7 +516,7 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
     const u32 child  = offset ? tree.new_node() : 0;
     if (!child)
     {
-        stopWorkers = true;
+        treeFull = true;
         x = float(leaf.wl.load()), d = leaf.d.load();
         leaf.state.store(EVALUATED, std::memory_order_release);
         return;

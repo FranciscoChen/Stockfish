@@ -81,13 +81,20 @@ class Tree {
             || edgeTop.load(std::memory_order_relaxed) + MAX_MOVES >= edgeCapacity;
     }
     usize size() const { return nodeTop.load(std::memory_order_relaxed); }
+    usize capacity() const { return nodeCapacity; }
 
     // Moves the root down the given moves, keeping that subtree and freeing the
     // rest. Returns false, leaving the tree unchanged, if the path is not in it.
     bool advance(const std::vector<Move>& moves);
 
+    // Frees memory until at most `keep` of each arena is in use by dropping the
+    // children of every expanded node with fewer visits than a threshold, the
+    // smallest that suffices. Such nodes keep their statistics and become
+    // EVALUATED, to be expanded again if the search returns. Returns the threshold.
+    u32 prune(double keep);
+
    private:
-    void compact(u32 newRoot);
+    void compact(u32 newRoot, u32 minVisits = 0);
 
     std::unique_ptr<Node[]> nodes;
     std::unique_ptr<Edge[]> edgePool;

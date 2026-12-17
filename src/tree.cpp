@@ -59,11 +59,44 @@ bool Tree::advance(const std::vector<Move>& moves) {
     return true;
 }
 
+u32 Tree::prune(double keep) {
+    // Visit counts fall along every path, so truncating the nodes below a
+    // threshold frees exactly the nodes whose parent is below it, and their edges.
+    constexpr u32                     Buckets = 1 << 16;
+    std::vector<std::pair<u64, u64>> freed(Buckets);  // (nodes, edges) by parent visits
+    std::vector<u32>                  stack{rootIndex};
+    while (!stack.empty())
+    {
+        const Node& node = nodes[stack.back()];
+        const bool  root = stack.back() == rootIndex;
+        stack.pop_back();
+        if (node.state != EXPANDED)
+            continue;
+        auto& f = freed[std::min<u32>(node.n, Buckets - 1)];
+        for (int k = 0; k < node.numEdges; ++k)
+            if (const u32 c = edgePool[node.edges + k].child)
+                stack.push_back(c), f.first += !root;
+        f.second += root ? 0 : node.numEdges;
+    }
+
+    u64 usedNodes = std::min(nodeTop.load(), nodeCapacity), usedEdges = std::min(edgeTop.load(), edgeCapacity);
+    u32 threshold = 0;
+    while (threshold < Buckets && (usedNodes > keep * nodeCapacity || usedEdges > keep * edgeCapacity))
+    {
+        usedNodes -= freed[threshold].first;
+        usedEdges -= freed[threshold].second;
+        ++threshold;
+    }
+    compact(rootIndex, threshold);
+    return threshold;
+}
+
 // Slides the kept subtree to the front of both arenas. Nodes and edge blocks
 // keep their relative order, so every copy moves data to a lower or equal
 // index and the work happens in place.
-void Tree::compact(u32 newRoot) {
-    const usize      top = std::min(nodeTop.load(), nodeCapacity);
+void Tree::compact(u32 newRoot, u32 minVisits) {
+    const bool       moved = newRoot != rootIndex;
+    const usize      top   = std::min(nodeTop.load(), nodeCapacity);
     std::vector<u32> map(top, 0);
     std::vector<u32> stack{newRoot};
     while (!stack.empty())
@@ -71,6 +104,11 @@ void Tree::compact(u32 newRoot) {
         const u32 i = stack.back();
         stack.pop_back();
         map[i] = 1;
+        if (nodes[i].state == EXPANDED && i != newRoot && nodes[i].n < minVisits)
+        {
+            nodes[i].state    = EVALUATED;
+            nodes[i].numEdges = 0;
+        }
         if (nodes[i].state == EXPANDED)
             for (int k = 0; k < nodes[i].numEdges; ++k)
                 if (u32 c = edgePool[nodes[i].edges + k].child)
@@ -118,7 +156,7 @@ void Tree::compact(u32 newRoot) {
             to.state   = from.state.load();
             to.lock    = false;
             // Repetition and 50-move outcomes depend on the path from the old root.
-            if (from.pathDependent)
+            if (moved && from.pathDependent)
             {
                 to.proven        = UNPROVEN;
                 to.pathDependent = false;

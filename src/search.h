@@ -82,7 +82,7 @@ class Engine {
     int               tbCardinality = 0;
     Move              instantMove   = Move::none();
 
-    std::atomic<bool> stopRequested{false}, stopWorkers{false};
+    std::atomic<bool> stopRequested{false}, stopWorkers{false}, treeFull{false};
     std::atomic<u64>  depthSum{0}, playouts{0}, tbHits{0};
     std::atomic<int>  selDepth{0};
     bool              silent = false;
