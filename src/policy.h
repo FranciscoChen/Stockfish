@@ -6,6 +6,7 @@
 #define POLICY_H_INCLUDED
 
 #include <array>
+#include <string>
 
 #include "bitboard.h"
 #include "position.h"
@@ -75,8 +76,14 @@ class PolicyFeatures {
     const Bitboard  enemy[5];
 };
 
-// Fills out[i] with the prior of moves[i]; the priors sum to 1.
+// Fills out[i] with the prior of moves[i]; the priors sum to 1. Positions in
+// the BT4 policy book get BT4's own priors, others the table's.
 void policy_priors(const Position& pos, const Move* moves, int n, float* out);
+
+// The BT4-it332 policy book (Polyglot, tools/policy-book in chessil.com): raw
+// BT4 priors over all legal moves of opening positions up to ply 16. An empty
+// path unloads it. Returns false if the file cannot be read.
+bool load_policy_book(const std::string& path);
 
 }  // namespace Stockfish
 

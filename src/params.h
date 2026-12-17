@@ -18,6 +18,8 @@ struct Param {
     X(CPuctFactor, 3894, 0, 20000)      /* x1000 */ \
     X(FpuReduction, 330, 0, 2000)       /* x1000 */ \
     X(PolicyTemp, 100, 10, 500)         /* x100 */ \
+    X(PolicyBookPlies, 16, 0, 1000)     /* deepest game ply looked up */ \
+    X(PolicyBookMix, 50, 0, 100)        /* % weight of a partial book */ \
     X(QSearchPlies, 16, 0, 32) \
     X(SmartPruning, 133, 0, 1000)       /* x100; 0 disables */ \
     X(TimeMovesToGo, 30, 5, 100) \

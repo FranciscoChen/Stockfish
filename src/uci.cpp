@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <sstream>
@@ -13,6 +14,7 @@
 
 #include "misc.h"
 #include "movegen.h"
+#include "policy.h"
 #include "params.h"
 #include "position.h"
 #include "search.h"
@@ -66,11 +68,23 @@ class Uci {
         if (!networkReady)
             sync_cout << "info string ERROR: network " << evalFile
                       << " not found; set EvalFile to its full path" << sync_endl;
+        load_book(PolicyBookDefault);
     }
 
     bool command(const std::string& line);  // false on quit
 
    private:
+    static constexpr const char* PolicyBookDefault = "bt4_it332_policy.bin";
+    // A bare file name is looked up next to the binary, like the network.
+    void load_book(const std::string& file) {
+        engine->wait();
+        const std::string path =
+          file.empty() || file == "<empty>" ? "" : file.find('/') == std::string::npos ? (std::filesystem::path(directory) / file).string() : file;
+        if (load_policy_book(path) && !path.empty())
+            sync_cout << "info string loaded policy book " << file << sync_endl;
+        else if (!path.empty())
+            sync_cout << "info string policy book " << file << " not found; priors come from the table" << sync_endl;
+    }
     void options();
     void setoption(std::istringstream& is);
     void position(std::istringstream& is);
@@ -89,7 +103,8 @@ void Uci::options() {
               << "option name SyzygyPath type string default <empty>\n"
               << "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
               << "option name Syzygy50MoveRule type check default true\n"
-              << "option name Ponder type check default false\n";
+              << "option name Ponder type check default false\n"
+              << "option name PolicyBook type string default " << PolicyBookDefault << "\n";
     for (const Param& p : params)
         std::cout << "option name " << p.name << " type spin default " << p.value << " min "
                   << p.min << " max " << p.max << "\n";
@@ -118,6 +133,8 @@ void Uci::setoption(std::istringstream& is) {
         engine->set_syzygy(value == "<empty>" ? "" : value);
     else if (name == "SyzygyProbeLimit")
         engine->tbOptions.probeLimit = std::stoi(value);
+    else if (name == "PolicyBook")
+        load_book(value);
     else if (name == "Ponder")
         ;  // the GUI decides with go ponder
     else if (name == "Syzygy50MoveRule")

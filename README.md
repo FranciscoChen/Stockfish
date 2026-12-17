@@ -11,6 +11,12 @@ A CPU Monte Carlo tree search chess engine.
   move) covering every legal move. Its features come from attack maps the
   position already holds; `tools/policy_train.cpp` trains it with the same
   feature code, and `tools/export_policy.py` writes `src/policy_weights.h`.
+- **Opening priors**: positions in a Polyglot book get the book's priors. The
+  default, `bt4_it332_policy.bin` (from `tools/policy-book` in chessil.com), holds
+  BT4's raw priors for every legal move to ply 16 and is used exactly. Books with
+  only some moves (ordinary Polyglot books) are blended with the table by
+  `PolicyBookMix`; `PolicyBookPlies` bounds the lookups. Set `PolicyBook` to
+  `<empty>` to disable.
 - **Endgames**: Syzygy WDL in the tree, DTZ ranking at the root.
 
 ## Build
