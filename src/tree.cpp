@@ -193,6 +193,7 @@ void Tree::compact(u32 minVisits) {
             to.state.store(from.state.load());
             to.proven.store(from.proven.load());
             to.pathDependent.store(from.pathDependent.load());
+            to.qsearchBest = from.qsearchBest;
         }
         else if (map[i])
             node(i).inFlight = 0, node(i).lock = false;

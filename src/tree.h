@@ -46,6 +46,7 @@ struct Node {
     std::atomic<u8>     proven;
     std::atomic<bool>   pathDependent;  // proof relies on repetition / 50-move history
     std::atomic<bool>   lock;
+    Move                qsearchBest;  // the first visit's best capture or evasion, if any
 
     void init() {
         n.store(0, std::memory_order_relaxed);
@@ -57,6 +58,7 @@ struct Node {
         proven.store(UNPROVEN, std::memory_order_relaxed);
         pathDependent.store(false, std::memory_order_relaxed);
         lock.store(false, std::memory_order_relaxed);
+        qsearchBest = Move::none();
     }
     // Value for the side that moved in: the proven result if any, else the mean.
     float q() const {

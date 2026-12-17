@@ -24,7 +24,15 @@ WDL to_wdl(Value v, const Position& pos) {
 }
 
 WDL Leaf::evaluate(Position& pos, int ply) {
-    return to_wdl(qsearch(pos, -VALUE_INFINITE, VALUE_INFINITE, ply, 0), pos);
+    best            = Move::none();
+    const Value v   = qsearch(pos, -VALUE_INFINITE, VALUE_INFINITE, ply, 0);
+    if (best)
+    {
+        do_move(pos, best);
+        bestChild = to_wdl(-v, pos);
+        undo_move(pos, best);
+    }
+    return to_wdl(v, pos);
 }
 
 Value Leaf::qsearch(Position& pos, Value alpha, Value beta, int ply, int qply) {
@@ -71,6 +79,8 @@ Value Leaf::qsearch(Position& pos, Value alpha, Value beta, int ply, int qply) {
         if (v > best)
         {
             best = v;
+            if (!qply && v > alpha)
+                this->best = *m;
             if (v > alpha)
             {
                 alpha = v;

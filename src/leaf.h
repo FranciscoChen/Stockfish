@@ -36,8 +36,12 @@ class Leaf {
     }
 
     // Quiescence value of pos for the side to move; ply is the distance from
-    // the search root and bounds the total depth.
+    // the search root and bounds the total depth. When a move beats standing
+    // pat, best is that move and bestChild the value it leads to, exact at the
+    // root of the search, for the side to move after it; otherwise none.
     WDL evaluate(Position& pos, int ply);
+    Move best = Move::none();
+    WDL  bestChild{};
 
     u64 qnodes = 0;
 
@@ -51,6 +55,11 @@ class Leaf {
 
 // Stockfish's calibrated cp -> WDL model, for the side to move.
 WDL to_wdl(Value v, const Position& pos);
+
+// Key for leaf values: the position and its 50-move count, which evaluate() scales by.
+inline u64 value_key(const Position& pos) {
+    return pos.key() ^ (u64(pos.rule50_count()) * 0x9E3779B97F4A7C15ULL);
+}
 
 }  // namespace Stockfish
 

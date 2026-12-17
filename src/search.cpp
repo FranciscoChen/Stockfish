@@ -618,13 +618,21 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
 
     if (!leaf.n.load(std::memory_order_relaxed) || ply >= MaxTreeDepth)
     {
-        // The value depends on the position and, through evaluate(), its 50-move count.
-        const u64 key = pos.key() ^ (u64(pos.rule50_count()) * 0x9E3779B97F4A7C15ULL);
-        if (!tree.values.probe(key, x, d))
+        if (!tree.values.probe(value_key(pos), x, d))
         {
             const WDL v = w.leaf.evaluate(pos, ply);
             x = -v.q(), d = v.d;
-            tree.values.store(key, x, d);
+            tree.values.store(value_key(pos), x, d);
+
+            // The qsearch also valued its best capture's position exactly: keep
+            // it, so expanding this node visits that move first, for free.
+            if ((leaf.qsearchBest = w.leaf.best))
+            {
+                const WDL c = w.leaf.bestChild;
+                w.leaf.do_move(pos, w.leaf.best);
+                tree.values.store(value_key(pos), -c.q(), c.d);
+                w.leaf.undo_move(pos, leaf.qsearchBest);
+            }
         }
         leaf.state.store(EVALUATED, std::memory_order_release);
         return;
@@ -632,9 +640,14 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
 
     float priors[MAX_MOVES];
     policy_priors(pos, list, count, priors);
+    // Edges by prior, after the first visit's best capture: its value is known,
+    // so this playout visits it first (children always fill a prefix of the edges).
     int order[MAX_MOVES];
     std::iota(order, order + count, 0);
-    std::stable_sort(order, order + count, [&](int a, int b) { return priors[a] > priors[b]; });
+    std::stable_sort(order, order + count, [&](int a, int b) {
+        const bool qa = list[a] == leaf.qsearchBest, qb = list[b] == leaf.qsearchBest;
+        return qa != qb ? qa : priors[a] > priors[b];
+    });
 
     const u32 offset = tree.new_edges(count);
     const u32 child  = offset ? tree.new_node() : 0;
