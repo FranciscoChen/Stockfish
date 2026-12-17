@@ -53,23 +53,30 @@ int book_priors(const Position& pos, const Move* moves, int n, float* out) {
     if (book.empty() || pos.game_ply() > param(PolicyBookPlies))
         return 0;
     const u64 key   = polyglot_key(pos);
-    auto      first = std::lower_bound(book.begin(), book.end(), key,
+    auto      entry = std::lower_bound(book.begin(), book.end(), key,
                                        [](const BookEntry& e, u64 k) { return e.key < k; });
+    // Each legal move by its Polyglot code, so an entry finds its move in one
+    // step. The slots are never cleared: a stale one fails the check below.
+    thread_local u8 slot[1 << 15];
+    for (int i = 0; i < n; ++i)
+        slot[polyglot_move(moves[i])] = u8(i), out[i] = 0;
     const float power = 1.0f / paramf(PolicyTemp, 100);
     float       total = 0;
     int         held  = 0;
-    for (int i = 0; i < n; ++i)
+    for (; entry != book.end() && entry->key == key; ++entry)
     {
-        out[i] = 0;
-        for (auto e = first; e != book.end() && e->key == key; ++e)
-            if (e->move == polyglot_move(moves[i]))
-                out[i] = std::pow(e->weight / 65535.0f, power), ++held;
-        total += out[i];
+        const int i = slot[entry->move & 0x7FFF];
+        if (i < n && polyglot_move(moves[i]) == entry->move)
+        {
+            const float w = entry->weight / 65535.0f;
+            total += out[i] = power == 1 ? w : std::pow(w, power);
+            ++held;
+        }
     }
     if (total <= 0)
         return 0;
     for (int i = 0; i < n; ++i)
-        out[i] /= total;
+        out[i] *= 1 / total;
     return held;
 }
 
