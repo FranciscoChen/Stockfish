@@ -13,13 +13,28 @@ constexpr usize EdgesPerNode = 20;
 
 void Tree::resize(usize megabytes) {
     const usize bytes = megabytes << 20;
-    nodeCapacity      = std::max<usize>(bytes / (sizeof(Node) + EdgesPerNode * sizeof(Edge)), 1024);
+    nodeCapacity      = std::max<usize>(bytes / (sizeof(Node) + EdgesPerNode * sizeof(Edge) + 16), 1024);
     edgeCapacity      = nodeCapacity * EdgesPerNode;
     nodes.reset();
     edgePool.reset();
     nodes    = std::make_unique<Node[]>(nodeCapacity);
     edgePool = std::make_unique<Edge[]>(edgeCapacity);
+    values.resize(nodeCapacity);
     clear();
+}
+
+void ValueCache::resize(usize entries) {
+    while (entries & (entries - 1))
+        entries &= entries - 1;
+    table.reset();
+    table = std::make_unique<Entry[]>(entries);
+    mask  = entries - 1;
+    clear();
+}
+
+void ValueCache::clear() {
+    for (u64 i = 0; i <= mask; ++i)
+        table[i].check.store(0, std::memory_order_relaxed), table[i].data.store(~0ULL, std::memory_order_relaxed);
 }
 
 void Tree::clear() {

@@ -6,6 +6,7 @@
 #define TREE_H_INCLUDED
 
 #include <atomic>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -64,10 +65,45 @@ struct Node {
     }
 };
 
+// Leaf values by position, shared across transpositions and kept across
+// moves: a new node whose position was valued anywhere skips its quiescence
+// search. The key must cover everything the value depends on. Lock-free: an
+// entry counts only if its check word is the key xor the data stored with it.
+class ValueCache {
+   public:
+    void resize(usize entries);  // rounded down to a power of two
+    void clear();
+
+    bool probe(u64 key, float& x, float& d) const {
+        const Entry& e    = table[key & mask];
+        const u64    data = e.data.load(std::memory_order_relaxed);
+        if ((e.check.load(std::memory_order_relaxed) ^ data) != key)
+            return false;
+        std::memcpy(&x, &data, 4), std::memcpy(&d, reinterpret_cast<const char*>(&data) + 4, 4);
+        return true;
+    }
+    void store(u64 key, float x, float d) {
+        Entry&    e    = table[key & mask];
+        u64       data;
+        std::memcpy(&data, &x, 4), std::memcpy(reinterpret_cast<char*>(&data) + 4, &d, 4);
+        e.check.store(key ^ data, std::memory_order_relaxed);
+        e.data.store(data, std::memory_order_relaxed);
+    }
+
+   private:
+    struct Entry {
+        std::atomic<u64> check, data;
+    };
+    std::unique_ptr<Entry[]> table;
+    u64                      mask = 0;
+};
+
 class Tree {
    public:
-    void resize(usize megabytes);
-    void clear();
+    void resize(usize megabytes);  // the tree and its value cache
+    void clear();                  // the tree only
+
+    ValueCache values;
 
     Node& root() { return nodes[rootIndex]; }
     Node& node(u32 i) { return nodes[i]; }

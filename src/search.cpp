@@ -82,6 +82,7 @@ void Engine::set_hash(int megabytes) {
 bool Engine::load_network(const std::string& directory, const std::string& file) {
     wait();
     network.load(directory, file, evalFile);
+    tree.values.clear();
     workersStale = true;
     const std::string wanted = file.empty() ? std::string(evalFile.defaultName) : file;
     return evalFile.current && evalFile.current->string() == wanted;
@@ -90,6 +91,7 @@ bool Engine::load_network(const std::string& directory, const std::string& file)
 void Engine::new_game() {
     wait();
     tree.clear();
+    tree.values.clear();
     treeFen.clear();
 }
 
@@ -595,8 +597,14 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
 
     if (!leaf.n.load(std::memory_order_relaxed) || ply >= MaxTreeDepth)
     {
-        const WDL v = w.leaf.evaluate(pos, ply);
-        x = -v.q(), d = v.d;
+        // The value depends on the position and, through evaluate(), its 50-move count.
+        const u64 key = pos.key() ^ (u64(pos.rule50_count()) * 0x9E3779B97F4A7C15ULL);
+        if (!tree.values.probe(key, x, d))
+        {
+            const WDL v = w.leaf.evaluate(pos, ply);
+            x = -v.q(), d = v.d;
+            tree.values.store(key, x, d);
+        }
         leaf.state.store(EVALUATED, std::memory_order_release);
         return;
     }
