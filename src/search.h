@@ -94,8 +94,10 @@ class Engine {
 
     std::atomic<bool> stopRequested{false}, stopWorkers{false}, treeFull{false}, ponderHit{false};
     TimePoint         ponderHitAt = 0;
-    std::atomic<u64>  depthSum{0}, playouts{0}, tbHits{0};
-    std::atomic<int>  selDepth{0};
+    std::atomic<u64>  tbHits{0};
+    u32               startVisits = 0;  // root visits when this search began
+    // Playouts this search: every playout updates the root, so no counter of its own.
+    u64 playouts() { return tree.root().n.load(std::memory_order_relaxed) - startVisits; }
     bool              silent = false;
 };
 

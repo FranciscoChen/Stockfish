@@ -111,13 +111,42 @@ bool Engine::set_position(const std::string& fen, const std::vector<std::string>
     return true;
 }
 
-// Moves the tree root to the game's first `plies` moves, keeping the subtree
-// if the tree holds that position. Done at go, not at position, so that a
-// ponder search can keep the replies the position command already passed.
+// Moves the tree root to `game`, the game's first `plies` moves, keeping the
+// subtree if the tree holds that position. Done at go, not at position, so
+// that a ponder search can keep the replies the position command passed.
+// GUIs that send only a FEN are matched by position key, up to two plies on.
 void Engine::move_tree_to(usize plies) {
-    const bool ahead = treeFen == gameFen && treeLine.size() <= plies
-                    && std::equal(treeLine.begin(), treeLine.end(), gameLine.begin());
-    if (!ahead || !tree.advance({gameLine.begin() + treeLine.size(), gameLine.begin() + plies}))
+    std::vector<Move> path;
+    bool              found = treeFen == gameFen && treeLine.size() <= plies
+                 && std::equal(treeLine.begin(), treeLine.end(), gameLine.begin());
+    if (found)
+        path.assign(gameLine.begin() + treeLine.size(), gameLine.begin() + plies);
+    else if (!treeFen.empty())
+    {
+        auto from = std::make_unique<Position>();
+        from->set(treeFen, false);
+        for (Move m : treeLine)
+            from->do_move(m);
+        auto reach = [&](auto& self, int depth) -> bool {
+            if (from->key() == game.key())
+                return true;
+            if (!depth)
+                return false;
+            for (Move m : MoveList<ALL>(*from))
+            {
+                from->do_move(m);
+                path.push_back(m);
+                const bool hit = self(self, depth - 1);
+                from->undo_move(m);
+                if (hit)
+                    return true;
+                path.pop_back();
+            }
+            return false;
+        };
+        found = reach(reach, 2);
+    }
+    if (!found || !tree.advance(path))
         tree.clear();
     treeFen = gameFen;
     treeLine.assign(gameLine.begin(), gameLine.begin() + plies);
@@ -210,8 +239,8 @@ void Engine::run() {
         workersStale = false;
     }
 
-    depthSum = playouts = tbHits = 0;
-    selDepth = 0;
+    tbHits      = 0;
+    startVisits = tree.root().n;
     bool running = false;
     auto start   = [&] {
         for (auto& w : workers)
@@ -321,7 +350,7 @@ bool Engine::should_stop(TimePoint elapsed) {
     Node& root = tree.root();
     if (stopWorkers || root.proven != UNPROVEN)
         return true;
-    if (limits.nodes && playouts >= limits.nodes)
+    if (limits.nodes && playouts() >= limits.nodes)
         return true;
     if (!optimum)
         return false;
@@ -353,7 +382,7 @@ bool Engine::should_stop(TimePoint elapsed) {
     // Lc0 smart pruning: stop once no other move can catch up in the remaining time.
     if (param(SmartPruning) && elapsed > 0)
     {
-        const double rate      = double(playouts) / elapsed;
+        const double rate      = double(playouts()) / elapsed;
         const double remaining = rate * (optimum - elapsed) * 100 / param(SmartPruning);
         if (bestN - secondN > remaining)
             return true;
@@ -396,11 +425,7 @@ void Engine::work(Worker& w) {
             prove_path(w);
         backup(w, x, d);
 
-        ++playouts;
-        depthSum += w.moves.size();
-        for (int s = selDepth; int(w.moves.size()) > s && !selDepth.compare_exchange_weak(s, w.moves.size());)
-        {}
-        if ((limits.nodes && playouts >= limits.nodes) || (!open_ended() && tree.root().proven != UNPROVEN))
+        if ((limits.nodes && playouts() >= limits.nodes) || (!open_ended() && tree.root().proven != UNPROVEN))
             stopWorkers = true;
     }
 }
@@ -700,7 +725,6 @@ void Engine::report() {
     const int       w       = std::clamp(int(std::lround(500 * (1 + q - dr))), 0, 1000);
     const int       l       = std::clamp(int(std::lround(500 * (1 - q - dr))), 0, 1000 - w);
     const TimePoint elapsed = std::max<TimePoint>(1, now() - limits.start);
-    const u64       count   = std::max<u64>(1, playouts);
 
     // A proven line is a mate only if it ends in checkmate; otherwise a tablebase result.
     std::ostringstream score;
@@ -723,8 +747,9 @@ void Engine::report() {
     else
         score << "cp " << to_cp(q);
 
-    sync_cout << "info depth " << std::max<u64>(1, depthSum / count) << " seldepth " << selDepth
-              << " time " << elapsed << " nodes " << root.n << " nps " << playouts * 1000 / elapsed
+    // Depth is the principal variation's length: nothing is counted per playout.
+    sync_cout << "info depth " << line.size() << " time " << elapsed << " nodes " << root.n
+              << " nps " << playouts() * 1000 / elapsed
               << " tbhits " << tbHits << " score " << score.str() << " wdl " << w << " "
               << 1000 - w - l << " " << l << " pv" << pv << sync_endl;
 }
@@ -757,7 +782,7 @@ void Engine::bench(int nodes) {
         go(l);
         wait();
         elapsed += now() - l.start;
-        total += playouts;
+        total += playouts();
         const u32 best = best_child(tree.root());
         for (int i = 0; best && i < tree.root().numEdges; ++i)
             if (tree.edges(tree.root())[i].child == best)
