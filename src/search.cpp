@@ -73,8 +73,8 @@ namespace {
 
 // Soft time limit scales, in thousandths, for a stable best move that is the
 // table's clear first choice or among its top three
-int ClockFirst = 880;
-int ClockTop   = 950;
+int ClockFirst = 869;
+int ClockTop   = 944;
 TUNE(SetRange(700, 1000), ClockFirst);
 TUNE(SetRange(800, 1000), ClockTop);
 
@@ -91,13 +91,13 @@ struct ClockPrior {
 };
 
 // Reduction change per logit of the quiet policy prior, and its bound
-int PriorLmrWeight = 12;
-int PriorLmrCap    = 1024;
+int PriorLmrWeight = 11;
+int PriorLmrCap    = 990;
 TUNE(SetRange(0, 48), PriorLmrWeight);
 TUNE(SetRange(0, 3072), PriorLmrCap);
 
 // Reduction relief for late root quiets in the policy's top three
-int           RootPriorLmr       = 512;
+int           RootPriorLmr       = 569;
 TUNE(SetRange(0, 2048), RootPriorLmr);
 constexpr int RootPriorMoveCount = 3;
 

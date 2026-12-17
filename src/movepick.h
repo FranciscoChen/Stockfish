@@ -32,9 +32,9 @@ enum Stages : i8;
 
 void score_root_moves(const Position&, ExtMove*, ExtMove*, i16*);
 
-// Quiet move prior distilled from Leela's policy into five small tables.
+// Move prior distilled from Leela's policy into six small tables.
 // init() builds the position-dependent part once per node; each move then
-// costs five table lookups. Scores are logits in integer units.
+// costs six table lookups. Scores are logits in integer units.
 class QuietPrior {
    public:
     void init(const Position& p);

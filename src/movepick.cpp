@@ -33,9 +33,9 @@ namespace Stockfish {
 
 // Quiet policy prior in interior move ordering: bonus per logit above the
 // node's mean logit, its bound, and the minimum depth that uses it
-int PriorWeight = 96;
-int PriorCap    = 8192;
-int PriorDepth  = 3;
+int PriorWeight = 95;
+int PriorCap    = 8282;
+int PriorDepth  = 4;
 TUNE(SetRange(0, 256), PriorWeight);
 TUNE(SetRange(1024, 16384), PriorCap);
 TUNE(SetRange(1, 8), PriorDepth);
@@ -283,9 +283,17 @@ int QuietPrior::operator()(Move m) const {
     const int    t = int(to) ^ flip, dst = 64 * piece + t;
     const int    a = risk(m.from_sq()), b = risk(to);
     const int    danger = (a & 3) + 4 * bool(a & 60);
+    const int    group  = 6 * phase + piece;
+    // Move kind: quiet, capture P..Q, promotion N..Q, capture-promotion N..Q
+    const int victim = m.type_of() == CASTLING   ? 0
+                     : m.type_of() == EN_PASSANT ? 1
+                     : pos->empty(m.to_sq())     ? 0
+                                                 : type_of(pos->piece_on(m.to_sq())) - PAWN + 1;
+    const int kind   = m.type_of() == PROMOTION ? 6 + (m.promotion_type() - KNIGHT) + 4 * bool(victim)
+                                                : victim;
     return MovePhase[64 * (384 * phase + src) + t] + TheirKingTo[king + dst]
-         + RiskFrom[64 * src + a] + RiskTo[64 * dst + b]
-         + Transition[512 * (6 * phase + piece) + 64 * danger + b];
+         + RiskFrom[64 * src + a] + RiskTo[64 * dst + b] + Transition[512 * group + 64 * danger + b]
+         + MoveKind[64 * (2 * (14 * group + kind) + pos->gives_check(m)) + b];
 }
 
 void score_root_moves(const Position& pos, ExtMove* first, ExtMove* end, i16* scores) {
