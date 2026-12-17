@@ -113,10 +113,10 @@ bool Engine::set_position(const std::string& fen, const std::vector<std::string>
     return true;
 }
 
-// GUIs that send only a FEN: if the tree root leads to the game's position
-// within two plies (the same position, or our move and the reply), rewrites
-// the game as the tree's FEN and moves. Pondering, tree reuse and repetition
-// detection then work as with a move list.
+// GUIs that send only a FEN: if the tree holds the game's position, on the
+// line from its base to its root or within two plies after the root (our move
+// and the reply), rewrites the game as the tree's FEN and moves. Pondering,
+// tree reuse and repetition detection then work as with a move list.
 void Engine::rebase() {
     if (treeFen.empty()
         || (treeFen == gameFen && treeLine.size() <= gameLine.size()
@@ -126,26 +126,37 @@ void Engine::rebase() {
     from->set(treeFen, false);
     for (Move m : treeLine)
         from->do_move(m);
-    std::vector<Move> path;
-    auto              reach = [&](auto& self, int depth) -> bool {
+    std::vector<Move> path;  // from the base
+    for (usize i = treeLine.size();; ++i)
+    {
         if (from->key() == game.key())
-            return true;
-        if (!depth)
-            return false;
-        for (Move m : MoveList<ALL>(*from))
+            break;
+        if (i == rootLine.size())
         {
-            from->do_move(m);
-            path.push_back(m);
-            const bool hit = self(self, depth - 1);
-            from->undo_move(m);
-            if (hit)
-                return true;
-            path.pop_back();
+            auto reach = [&](auto& self, int depth) -> bool {
+                if (from->key() == game.key())
+                    return true;
+                if (!depth)
+                    return false;
+                for (Move m : MoveList<ALL>(*from))
+                {
+                    from->do_move(m);
+                    path.push_back(m);
+                    const bool hit = self(self, depth - 1);
+                    from->undo_move(m);
+                    if (hit)
+                        return true;
+                    path.pop_back();
+                }
+                return false;
+            };
+            if (!reach(reach, 2))
+                return;
+            break;
         }
-        return false;
-    };
-    if (!reach(reach, 2))
-        return;
+        from->do_move(rootLine[i]);
+        path.push_back(rootLine[i]);
+    }
     game.set(treeFen, false);
     gameFen  = treeFen;
     gameLine = treeLine;
@@ -154,16 +165,25 @@ void Engine::rebase() {
         game.do_move(m);
 }
 
-// Moves the tree root to the game's first `plies` moves, keeping the subtree
-// if the tree holds that position. Done at go, not at position, so that a
-// ponder search can keep the replies the position command already passed.
+// Makes the game's first `plies` moves the tree root. Done at go, not at
+// position, so that a ponder search can keep the replies the position
+// command already passed. The tree finds any position below its base.
 void Engine::move_tree_to(usize plies) {
-    const bool ahead = treeFen == gameFen && treeLine.size() <= plies
-                    && std::equal(treeLine.begin(), treeLine.end(), gameLine.begin());
-    if (!ahead || !tree.advance({gameLine.begin() + treeLine.size(), gameLine.begin() + plies}))
-        tree.clear();
-    treeFen = gameFen;
-    treeLine.assign(gameLine.begin(), gameLine.begin() + plies);
+    const std::vector<Move> target(gameLine.begin(), gameLine.begin() + plies);
+    const bool              held = treeFen == gameFen && treeLine.size() <= plies
+                    && std::equal(treeLine.begin(), treeLine.end(), target.begin())
+                    && tree.reroot({target.begin() + treeLine.size(), target.end()});
+    rootLine = target;
+    if (!held)
+    {
+        treeFen = gameFen;
+        clear_tree();
+    }
+}
+
+void Engine::clear_tree() {
+    tree.clear();
+    treeLine = rootLine;
 }
 
 void Engine::go(const Limits& l) {
@@ -220,7 +240,7 @@ void Engine::run() {
         }
     }
     if (!rootFilter.empty() && tree.root().state == EXPANDED)
-        tree.clear();  // the root's edges must be rebuilt from the filter
+        clear_tree();  // the root's edges must be rebuilt from the filter
     instantMove = legal.size() == 1 ? *legal.begin() : rootFilter.size() == 1 ? rootFilter[0] : Move::none();
 
     // Time budget.
@@ -279,9 +299,10 @@ void Engine::run() {
             // coldest subtrees and go on. Nothing is checked per playout for this.
             join();
             const u32 threshold = tree.prune(PruneKeep);
+            treeLine            = rootLine;  // pruning makes the root the base
             if (!silent)
                 sync_cout << "info string hash full: dropped subtrees below " << threshold
-                          << " visits, " << tree.size() * 100 / tree.capacity() << "% in use" << sync_endl;
+                          << " visits, " << tree.permille() / 10 << "% in use" << sync_endl;
             treeFull = false;
             if (!tree.full())  // else nothing is left to free: stop as before pruning existed
                 stopWorkers = false, start();

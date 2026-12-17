@@ -68,6 +68,7 @@ class Engine {
     void report();
     void rebase();
     void move_tree_to(usize plies);
+    void clear_tree();
     bool open_ended() const { return limits.infinite || limits.ponder; }
     bool should_stop(TimePoint elapsed);
     u32  best_child(Node& node);
@@ -83,8 +84,9 @@ class Engine {
     Tree                                 tree;
 
     Position          game;
-    std::string       gameFen, treeFen;  // the tree root is treeFen + treeLine
-    std::vector<Move> gameLine, treeLine;
+    // The tree's base is treeFen + treeLine, its root treeFen + rootLine.
+    std::string       gameFen, treeFen;
+    std::vector<Move> gameLine, treeLine, rootLine;
     Move              ponderMove = Move::none();
 
     Limits            limits;

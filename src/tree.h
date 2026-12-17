@@ -98,45 +98,60 @@ class ValueCache {
     u64                      mask = 0;
 };
 
+// One arena of 8-byte slots: nodes (4 slots) grow up from the bottom, edge
+// blocks (1 slot per edge) down from the top, so the hash is full only when
+// they meet, whatever the ratio of edges to nodes. Indices are slots or node
+// numbers, 0 meaning none; one atomic word holds both tops.
+//
+// The tree keeps everything reachable from its base, the oldest root still
+// held: a later root anywhere below it (forward, back or sideways) is found
+// by walking from the base. Pruning keeps only the root's subtree and makes
+// the root the base.
 class Tree {
    public:
     void resize(usize megabytes);  // the tree and its value cache
-    void clear();                  // the tree only
+    void clear();                  // a single fresh node, base and root
 
     ValueCache values;
 
-    Node& root() { return nodes[rootIndex]; }
-    Node& node(u32 i) { return nodes[i]; }
-    Edge* edges(const Node& n) { return &edgePool[n.edges]; }
+    Node& root() { return node(rootIndex); }
+    Node& node(u32 i) { return *reinterpret_cast<Node*>(&arena[4 * usize(i)]); }
+    Edge* edges(const Node& n) { return reinterpret_cast<Edge*>(&arena[n.edges]); }
 
     // 0 when the arena is exhausted.
-    u32 new_node();
-    u32 new_edges(int count);
-    bool full() const {
-        return nodeTop.load(std::memory_order_relaxed) + 1 >= nodeCapacity
-            || edgeTop.load(std::memory_order_relaxed) + MAX_MOVES >= edgeCapacity;
-    }
-    usize size() const { return nodeTop.load(std::memory_order_relaxed); }
-    usize capacity() const { return nodeCapacity; }
+    u32  new_node();
+    u32  new_edges(int count);
+    bool full() const { return free_slots() < 4 + MAX_MOVES; }
+    int  permille() const { return int(1000 - free_slots() * 1000 / slots); }
 
-    // Moves the root down the given moves, keeping that subtree and freeing the
-    // rest. Returns false, leaving the tree unchanged, if the path is not in it.
-    bool advance(const std::vector<Move>& moves);
+    // Makes the node at the end of `path`, played from the base, the root.
+    // Returns false, changing nothing, if the tree does not hold it.
+    bool reroot(const std::vector<Move>& path);
 
-    // Frees memory until at most `keep` of each arena is in use by dropping the
-    // children of every expanded node with fewer visits than a threshold, the
-    // smallest that suffices. Such nodes keep their statistics and become
-    // EVALUATED, to be expanded again if the search returns. Returns the threshold.
+    // Frees memory until at most `keep` of the arena is in use: drops what the
+    // root cannot reach, then the children of every expanded node with fewer
+    // visits than a threshold, the smallest that suffices. Such nodes keep
+    // their statistics and become EVALUATED, to be expanded again if the
+    // search returns. Returns the threshold.
     u32 prune(double keep);
 
    private:
-    void compact(u32 newRoot, u32 minVisits = 0);
+    struct alignas(64) Line {
+        u64 slot[8];
+    };
+    static_assert(sizeof(Node) == 32 && sizeof(Edge) == 8);
 
-    std::unique_ptr<Node[]> nodes;
-    std::unique_ptr<Edge[]> edgePool;
-    usize                   nodeCapacity = 0, edgeCapacity = 0;
-    std::atomic<usize>      nodeTop{1}, edgeTop{1};  // index 0 means "none"
-    u32                     rootIndex = 0;
+    usize free_slots() const {
+        const u64 t = tops.load(std::memory_order_relaxed);
+        return std::max<i64>(0, i64(t >> 32) - 4 * i64(u32(t)));
+    }
+    void compact(u32 minVisits);
+
+    std::unique_ptr<Line[]> lines;
+    u64*                    arena = nullptr;
+    usize                   slots = 0;
+    std::atomic<u64>        tops{0};  // lowest edge slot << 32 | next node number
+    u32                     rootIndex = 0, baseIndex = 0;
 };
 
 }  // namespace Stockfish

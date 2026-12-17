@@ -84,7 +84,7 @@ class Uci {
 
 void Uci::options() {
     std::cout << "option name Threads type spin default 1 min 1 max 1024\n"
-              << "option name Hash type spin default 256 min 16 max 1048576\n"
+              << "option name Hash type spin default 256 min 16 max 32768\n"
               << "option name EvalFile type string default " << EvalFileDefaultName << "\n"
               << "option name SyzygyPath type string default <empty>\n"
               << "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
