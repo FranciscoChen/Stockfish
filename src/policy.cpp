@@ -44,7 +44,7 @@ u64 polyglot_key(const Position& pos) {
 // king takes rook, as in Stockfish.
 u16 polyglot_move(Move m) {
     const int promotion = m.type_of() == PROMOTION ? m.promotion_type() - KNIGHT + 1 : 0;
-    return u16(promotion << 12 | m.from_sq() << 6 | m.to_sq());
+    return u16(promotion << 12 | int(m.from_sq()) << 6 | int(m.to_sq()));
 }
 
 // The book's distribution over the legal moves (sharpened like the table's by
