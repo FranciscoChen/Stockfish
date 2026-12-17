@@ -66,6 +66,7 @@ class Engine {
     void backup(Worker& w, float x, float d);
     void prove_path(Worker& w);
     void report();
+    void rebase();
     void move_tree_to(usize plies);
     bool open_ended() const { return limits.infinite || limits.ponder; }
     bool should_stop(TimePoint elapsed);

@@ -111,42 +111,54 @@ bool Engine::set_position(const std::string& fen, const std::vector<std::string>
     return true;
 }
 
-// Moves the tree root to `game`, the game's first `plies` moves, keeping the
-// subtree if the tree holds that position. Done at go, not at position, so
-// that a ponder search can keep the replies the position command passed.
-// GUIs that send only a FEN are matched by position key, up to two plies on.
-void Engine::move_tree_to(usize plies) {
+// GUIs that send only a FEN: if the tree root leads to the game's position
+// within two plies (the same position, or our move and the reply), rewrites
+// the game as the tree's FEN and moves. Pondering, tree reuse and repetition
+// detection then work as with a move list.
+void Engine::rebase() {
+    if (treeFen.empty()
+        || (treeFen == gameFen && treeLine.size() <= gameLine.size()
+            && std::equal(treeLine.begin(), treeLine.end(), gameLine.begin())))
+        return;
+    auto from = std::make_unique<Position>();
+    from->set(treeFen, false);
+    for (Move m : treeLine)
+        from->do_move(m);
     std::vector<Move> path;
-    bool              found = treeFen == gameFen && treeLine.size() <= plies
-                 && std::equal(treeLine.begin(), treeLine.end(), gameLine.begin());
-    if (found)
-        path.assign(gameLine.begin() + treeLine.size(), gameLine.begin() + plies);
-    else if (!treeFen.empty())
-    {
-        auto from = std::make_unique<Position>();
-        from->set(treeFen, false);
-        for (Move m : treeLine)
-            from->do_move(m);
-        auto reach = [&](auto& self, int depth) -> bool {
-            if (from->key() == game.key())
-                return true;
-            if (!depth)
-                return false;
-            for (Move m : MoveList<ALL>(*from))
-            {
-                from->do_move(m);
-                path.push_back(m);
-                const bool hit = self(self, depth - 1);
-                from->undo_move(m);
-                if (hit)
-                    return true;
-                path.pop_back();
-            }
+    auto              reach = [&](auto& self, int depth) -> bool {
+        if (from->key() == game.key())
+            return true;
+        if (!depth)
             return false;
-        };
-        found = reach(reach, 2);
-    }
-    if (!found || !tree.advance(path))
+        for (Move m : MoveList<ALL>(*from))
+        {
+            from->do_move(m);
+            path.push_back(m);
+            const bool hit = self(self, depth - 1);
+            from->undo_move(m);
+            if (hit)
+                return true;
+            path.pop_back();
+        }
+        return false;
+    };
+    if (!reach(reach, 2))
+        return;
+    game.set(treeFen, false);
+    gameFen  = treeFen;
+    gameLine = treeLine;
+    gameLine.insert(gameLine.end(), path.begin(), path.end());
+    for (Move m : gameLine)
+        game.do_move(m);
+}
+
+// Moves the tree root to the game's first `plies` moves, keeping the subtree
+// if the tree holds that position. Done at go, not at position, so that a
+// ponder search can keep the replies the position command already passed.
+void Engine::move_tree_to(usize plies) {
+    const bool ahead = treeFen == gameFen && treeLine.size() <= plies
+                    && std::equal(treeLine.begin(), treeLine.end(), gameLine.begin());
+    if (!ahead || !tree.advance({gameLine.begin() + treeLine.size(), gameLine.begin() + plies}))
         tree.clear();
     treeFen = gameFen;
     treeLine.assign(gameLine.begin(), gameLine.begin() + plies);
@@ -159,6 +171,7 @@ void Engine::go(const Limits& l) {
     stopWorkers   = false;
     treeFull      = false;
     ponderHit     = false;
+    rebase();
     ponderMove    = l.ponder && !gameLine.empty() ? gameLine.back() : Move::none();
     if (ponderMove)
         game.undo_move(ponderMove);
