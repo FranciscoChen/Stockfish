@@ -160,7 +160,7 @@ void Engine::run() {
             tbCardinality = config.cardinality;
         }
     }
-    if (!rootFilter.empty() && tree.root().state != FRESH)
+    if (!rootFilter.empty() && tree.root().state == EXPANDED)
         tree.clear();  // the root's edges must be rebuilt from the filter
     instantMove = legal.size() == 1 ? *legal.begin() : rootFilter.size() == 1 ? rootFilter[0] : Move::none();
 
@@ -335,7 +335,7 @@ bool Engine::select(Worker& w) {
         if (node->proven != UNPROVEN)
             return true;
         u8 state = node->state.load(std::memory_order_acquire);
-        if (state == FRESH && node->state.compare_exchange_strong(state, EXPANDING))
+        if ((state == FRESH || state == EVALUATED) && node->state.compare_exchange_strong(state, EXPANDING))
             return true;
         if (state != EXPANDED)
             break;
@@ -411,8 +411,10 @@ bool Engine::select(Worker& w) {
     return false;
 }
 
-// Values the leaf for the side that moved into it (x = win - loss, d = draw),
-// expanding it unless the result is already known.
+// Values the leaf for the side that moved into it (x = win - loss, d = draw).
+// A first visit only values the node. A second visit expands it and continues
+// into its highest-prior child, the move PUCT picks when no child is visited,
+// so the prior is computed only for nodes the search returns to.
 void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
     Node&     leaf = *w.path.back();
     Position& pos  = w.pos;
@@ -469,20 +471,27 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
                                    })
                     - list);
 
+    if (!leaf.n.load(std::memory_order_relaxed) || ply >= MaxTreeDepth)
+    {
+        const WDL v = w.leaf.evaluate(pos, ply);
+        x = -v.q(), d = v.d;
+        leaf.state.store(EVALUATED, std::memory_order_release);
+        return;
+    }
+
     float priors[MAX_MOVES];
     policy_priors(pos, list, count, priors);
     int order[MAX_MOVES];
     std::iota(order, order + count, 0);
     std::stable_sort(order, order + count, [&](int a, int b) { return priors[a] > priors[b]; });
 
-    const WDL v = w.leaf.evaluate(pos, ply);
-    x = -v.q(), d = v.d;
-
     const u32 offset = tree.new_edges(count);
-    if (!offset)
+    const u32 child  = offset ? tree.new_node() : 0;
+    if (!child)
     {
         stopWorkers = true;
-        leaf.state  = FRESH;
+        x = float(leaf.wl.load()), d = leaf.d.load();
+        leaf.state.store(EVALUATED, std::memory_order_release);
         return;
     }
     leaf.edges  = offset;
@@ -493,8 +502,18 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
         edges[i].prior = u16(std::clamp(std::lround(priors[order[i]] * 65535), 1L, 65535L));
         edges[i].child.store(0, std::memory_order_relaxed);
     }
+    Node& next = tree.node(child);
+    next.state.store(EXPANDING, std::memory_order_relaxed);
+    next.inFlight.store(1, std::memory_order_relaxed);
+    edges[0].child.store(child, std::memory_order_relaxed);
     leaf.numEdges = u8(count);
     leaf.state.store(EXPANDED, std::memory_order_release);
+
+    w.path.push_back(&next);
+    w.moves.push_back(edges[0].move);
+    w.leaf.do_move(pos, edges[0].move);
+    w.applied.push_back(edges[0].move);
+    evaluate_leaf(w, x, d);
 }
 
 // After the leaf is proven, proves its ancestors where the children allow:

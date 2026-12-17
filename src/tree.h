@@ -23,7 +23,8 @@ enum Proven : u8 {
 
 enum NodeState : u8 {
     FRESH,      // never evaluated
-    EXPANDING,  // one thread is evaluating it
+    EVALUATED,  // valued once; edges and priors wait for a second visit
+    EXPANDING,  // one thread is evaluating or expanding it
     EXPANDED    // edges and priors are set
 };
 

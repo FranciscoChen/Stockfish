@@ -6,8 +6,9 @@
 namespace Stockfish {
 
 namespace {
-// Average expanded node: one node plus ~32 edges.
-constexpr usize EdgesPerNode = 32;
+// Edges reserved per node. Only revisited nodes get edges: bench trees
+// average 11 per node, at most 19 in any position.
+constexpr usize EdgesPerNode = 20;
 }
 
 void Tree::resize(usize megabytes) {
