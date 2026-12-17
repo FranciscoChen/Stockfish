@@ -76,6 +76,7 @@ void Engine::set_threads(int n) {
 void Engine::set_hash(int megabytes) {
     wait();
     tree.resize(megabytes);
+    treeFen.clear();
 }
 
 bool Engine::load_network(const std::string& directory, const std::string& file) {
@@ -89,31 +90,37 @@ bool Engine::load_network(const std::string& directory, const std::string& file)
 void Engine::new_game() {
     wait();
     tree.clear();
+    treeFen.clear();
 }
 
 bool Engine::set_position(const std::string& fen, const std::vector<std::string>& moves) {
     wait();
     if (game.set(fen, false).has_value())
         return false;
-
-    const bool sameGame =
-      fen == gameFen && moves.size() >= gameMoves.size()
-      && std::equal(gameMoves.begin(), gameMoves.end(), moves.begin());
-    std::vector<Move> played;
-    for (usize i = 0; i < moves.size(); ++i)
+    std::vector<Move> line;
+    for (const auto& text : moves)
     {
-        const Move m = UCIEngine::to_move(game, moves[i]);
+        const Move m = UCIEngine::to_move(game, text);
         if (m == Move::none())
             return false;
-        if (i >= gameMoves.size())
-            played.push_back(m);
+        line.push_back(m);
         game.do_move(m);
     }
-    if (!sameGame || !tree.advance(played))
-        tree.clear();
-    gameFen   = fen;
-    gameMoves = moves;
+    gameFen  = fen;
+    gameLine = line;
     return true;
+}
+
+// Moves the tree root to the game's first `plies` moves, keeping the subtree
+// if the tree holds that position. Done at go, not at position, so that a
+// ponder search can keep the replies the position command already passed.
+void Engine::move_tree_to(usize plies) {
+    const bool ahead = treeFen == gameFen && treeLine.size() <= plies
+                    && std::equal(treeLine.begin(), treeLine.end(), gameLine.begin());
+    if (!ahead || !tree.advance({gameLine.begin() + treeLine.size(), gameLine.begin() + plies}))
+        tree.clear();
+    treeFen = gameFen;
+    treeLine.assign(gameLine.begin(), gameLine.begin() + plies);
 }
 
 void Engine::go(const Limits& l) {
@@ -122,7 +129,12 @@ void Engine::go(const Limits& l) {
     stopRequested = false;
     stopWorkers   = false;
     treeFull      = false;
-    coordinator   = std::thread(&Engine::run, this);
+    ponderHit     = false;
+    ponderMove    = l.ponder && !gameLine.empty() ? gameLine.back() : Move::none();
+    if (ponderMove)
+        game.undo_move(ponderMove);
+    move_tree_to(gameLine.size() - bool(ponderMove));
+    coordinator = std::thread(&Engine::run, this);
 }
 
 void Engine::wait() {
@@ -135,19 +147,20 @@ void Engine::run() {
     if (!legal.size())
     {
         sync_cout << "info depth 0 score " << (game.checkers() ? "mate 0" : "cp 0") << sync_endl;
-        while (limits.infinite && !stopRequested)
+        while (open_ended() && !stopRequested && !ponderHit)
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         sync_cout << "bestmove (none)" << sync_endl;
         return;
     }
 
-    // Root moves: searchmoves, then Syzygy DTZ ranking keeps only the best-ranked moves.
+    // Root moves: searchmoves, then Syzygy DTZ ranking keeps only the best-ranked
+    // moves. A ponder root is the opponent's turn: it keeps every reply.
     rootFilter.clear();
-    for (Move m : limits.searchmoves)
+    tbCardinality = std::min(tbOptions.probeLimit, Tablebases::MaxCardinality);
+    for (Move m : limits.ponder ? std::vector<Move>{} : limits.searchmoves)
         if (legal.contains(m))
             rootFilter.push_back(m);
-    tbCardinality = std::min(tbOptions.probeLimit, Tablebases::MaxCardinality);
-    if (tbCardinality >= game.count<ALL_PIECES>() && !game.can_castle(ANY_CASTLING))
+    if (!limits.ponder && tbCardinality >= game.count<ALL_PIECES>() && !game.can_castle(ANY_CASTLING))
     {
         Search::RootMoves rootMoves;
         for (Move m : rootFilter.empty() ? std::vector<Move>(legal.begin(), legal.end()) : rootFilter)
@@ -183,7 +196,7 @@ void Engine::run() {
         optimum = std::max<TimePoint>(1, std::min(optimum, maximum));
     }
 
-    if (instantMove && !limits.infinite)
+    if (instantMove && !open_ended())
     {
         sync_cout << "bestmove " << UCIEngine::move(instantMove) << sync_endl;
         return;
@@ -243,21 +256,67 @@ void Engine::run() {
         join();
     treeFull = false;
 
+    if (limits.ponder)
+    {
+        if (!silent)
+            report();
+        if (ponderMove)
+            game.do_move(ponderMove);  // back to the position the GUI gave
+        if (ponderHit && !stopRequested)
+        {
+            // Continue as a normal search of that position, timed from the hit.
+            if (ponderMove)
+                move_tree_to(gameLine.size());
+            limits.ponder = false;
+            limits.start  = ponderHitAt;
+            ponderHit     = false;
+            ponderMove    = Move::none();
+            return run();
+        }
+    }
     if (silent)
         return;
-    report();
-    const u32 best = best_child(tree.root());
-    Move      move = Move::none();
-    for (int i = 0; best && i < tree.root().numEdges; ++i)
-        if (tree.edges(tree.root())[i].child == best)
-            move = tree.edges(tree.root())[i].move;
-    sync_cout << "bestmove " << UCIEngine::move(move ? move : *legal.begin()) << sync_endl;
+    if (!limits.ponder)
+        report();
+
+    // The answer is for the GUI's position: under the predicted reply if pondering.
+    Node* top = &tree.root();
+    if (ponderMove)
+    {
+        const u32 c = child_of(tree.root(), ponderMove);
+        top         = c && tree.node(c).state == EXPANDED ? &tree.node(c) : nullptr;
+    }
+    const Move    move  = top ? best_move(*top) : Move::none();
+    const u32     next  = move ? child_of(*top, move) : 0;
+    const Move    reply = next && tree.node(next).state == EXPANDED ? best_move(tree.node(next)) : Move::none();
+    std::ostringstream out;
+    out << "bestmove " << UCIEngine::move(move ? move : *MoveList<ALL>(game).begin());
+    if (reply)
+        out << " ponder " << UCIEngine::move(reply);
+    sync_cout << out.str() << sync_endl;
+}
+
+u32 Engine::child_of(Node& node, Move m) {
+    Edge* edges = tree.edges(node);
+    for (int i = 0; node.state == EXPANDED && i < node.numEdges; ++i)
+        if (edges[i].move == m)
+            return edges[i].child;
+    return 0;
+}
+
+Move Engine::best_move(Node& node) {
+    const u32 best  = best_child(node);
+    Edge*     edges = tree.edges(node);
+    for (int i = 0; best && i < node.numEdges; ++i)
+        if (edges[i].child == best)
+            return edges[i].move;
+    return Move::none();
 }
 
 bool Engine::should_stop(TimePoint elapsed) {
-    if (stopRequested)
+    if (stopRequested || (limits.ponder && ponderHit))
         return true;
-    if (limits.infinite)
+    if (open_ended())
         return false;
     Node& root = tree.root();
     if (stopWorkers || root.proven != UNPROVEN)
@@ -343,7 +402,7 @@ void Engine::work(Worker& w) {
         {}
         if (tree.full())
             treeFull = true;
-        if ((limits.nodes && playouts >= limits.nodes) || (!limits.infinite && tree.root().proven != UNPROVEN))
+        if ((limits.nodes && playouts >= limits.nodes) || (!open_ended() && tree.root().proven != UNPROVEN))
             stopWorkers = true;
     }
 }
@@ -610,8 +669,12 @@ u32 Engine::best_child(Node& node) {
     return best;
 }
 
+// While pondering, reports the line after the predicted reply, as the GUI expects.
 void Engine::report() {
-    Node&     root = tree.root();
+    const u32 top = ponderMove ? child_of(tree.root(), ponderMove) : 0;
+    if (ponderMove && (!top || tree.node(top).state != EXPANDED))
+        return;
+    Node&     root = top ? tree.node(top) : tree.root();
     const u32 best = best_child(root);
     if (!best)
         return;
@@ -648,6 +711,8 @@ void Engine::report() {
         auto end = std::make_unique<Position>();
         end->set(game.fen(), false);
         end->copy_state_infos(game);
+        if (ponderMove)
+            end->do_move(ponderMove);
         for (Move m : line)
             end->do_move(m);
         const int  plies = int(line.size());

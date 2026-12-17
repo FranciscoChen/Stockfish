@@ -88,7 +88,8 @@ void Uci::options() {
               << "option name EvalFile type string default " << EvalFileDefaultName << "\n"
               << "option name SyzygyPath type string default <empty>\n"
               << "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
-              << "option name Syzygy50MoveRule type check default true\n";
+              << "option name Syzygy50MoveRule type check default true\n"
+              << "option name Ponder type check default false\n";
     for (const Param& p : params)
         std::cout << "option name " << p.name << " type spin default " << p.value << " min "
                   << p.min << " max " << p.max << "\n";
@@ -117,6 +118,8 @@ void Uci::setoption(std::istringstream& is) {
         engine->set_syzygy(value == "<empty>" ? "" : value);
     else if (name == "SyzygyProbeLimit")
         engine->tbOptions.probeLimit = std::stoi(value);
+    else if (name == "Ponder")
+        ;  // the GUI decides with go ponder
     else if (name == "Syzygy50MoveRule")
         engine->tbOptions.rule50 = value == "true";
     else
@@ -174,8 +177,10 @@ void Uci::go(std::istringstream& is) {
             is >> limits.movetime;
         else if (token == "nodes")
             is >> limits.nodes;
-        else if (token == "infinite" || token == "ponder")
+        else if (token == "infinite")
             limits.infinite = true;
+        else if (token == "ponder")
+            limits.ponder = true;
 
     if (!networkReady)
     {
@@ -216,7 +221,7 @@ bool Uci::command(const std::string& line) {
     else if (token == "stop")
         engine->stop();
     else if (token == "ponderhit")
-        engine->stop();  // ponder searches run as infinite ones
+        engine->ponderhit();
     else if (token == "bench")
     {
         int nodes = 2000;

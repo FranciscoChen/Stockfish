@@ -25,6 +25,7 @@ struct Limits {
     int               movestogo = 0;
     u64               nodes     = 0;
     bool              infinite  = false;
+    bool              ponder    = false;  // until ponderhit or stop
     std::vector<Move> searchmoves;
 };
 
@@ -44,8 +45,12 @@ class Engine {
     Position& position() { return game; }
     void      new_game();
 
-    void go(const Limits& limits);  // returns at once; prints bestmove when done
+    // Returns at once; prints bestmove when done. A ponder search runs from
+    // the position before the last move (the predicted reply), so the tree
+    // covers every reply, and reports and answers for the position after it.
+    void go(const Limits& limits);
     void stop() { stopRequested = true; }
+    void ponderhit() { ponderHitAt = now(), ponderHit = true; }
     void wait();                    // joins a finished or stopping search
 
     // Deterministic node-limited searches over fixed positions; prints a signature.
@@ -61,8 +66,12 @@ class Engine {
     void backup(Worker& w, float x, float d);
     void prove_path(Worker& w);
     void report();
+    void move_tree_to(usize plies);
+    bool open_ended() const { return limits.infinite || limits.ponder; }
     bool should_stop(TimePoint elapsed);
     u32  best_child(Node& node);
+    u32  child_of(Node& node, Move m);
+    Move best_move(Node& node);
 
     Eval::NNUE::Network                  network;
     Eval::NNUE::EvalFile                 evalFile;
@@ -72,9 +81,10 @@ class Engine {
     std::thread                          coordinator;
     Tree                                 tree;
 
-    Position                 game;
-    std::string              gameFen;
-    std::vector<std::string> gameMoves;
+    Position          game;
+    std::string       gameFen, treeFen;  // the tree root is treeFen + treeLine
+    std::vector<Move> gameLine, treeLine;
+    Move              ponderMove = Move::none();
 
     Limits            limits;
     TimePoint         optimum = 0, maximum = 0;
@@ -82,7 +92,8 @@ class Engine {
     int               tbCardinality = 0;
     Move              instantMove   = Move::none();
 
-    std::atomic<bool> stopRequested{false}, stopWorkers{false}, treeFull{false};
+    std::atomic<bool> stopRequested{false}, stopWorkers{false}, treeFull{false}, ponderHit{false};
+    TimePoint         ponderHitAt = 0;
     std::atomic<u64>  depthSum{0}, playouts{0}, tbHits{0};
     std::atomic<int>  selDepth{0};
     bool              silent = false;
