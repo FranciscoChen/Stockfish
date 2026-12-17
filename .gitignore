@@ -1,4 +1,5 @@
 src/chessil
+src/stockfish
 *.o
 *.d
 *.nnue

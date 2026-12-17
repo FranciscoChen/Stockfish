@@ -15,6 +15,14 @@
 ARCH     ?= x86-64-bmi2
 CXX      ?= g++
 EXE      ?= chessil
+NET      := nn-f12a5c2e781c.nnue
+
+# Stockfish's build interface, as the chessil.com admin tests use it:
+#   make -j1 build ARCH=x86-64-bmi2 COMP=gcc COMPCXX=g++-12 EXTRALDFLAGS=-static
+# builds src/stockfish, a copy of chessil, and fetches the network beside it.
+ifdef COMPCXX
+	CXX := $(COMPCXX)
+endif
 DEBUG    ?= no
 
 SRCS = main.cpp uci.cpp search.cpp tree.cpp leaf.cpp policy.cpp \
@@ -25,7 +33,7 @@ OBJS = $(SRCS:.cpp=.o)
 
 CXXFLAGS += -std=c++17 -Wall -Wextra -Wcast-qual -fno-exceptions -pthread \
             -DIS_64BIT -DNNUE_EMBEDDING_OFF -m64
-LDFLAGS  += -pthread
+LDFLAGS  += -pthread $(EXTRALDFLAGS)
 
 ifeq ($(DEBUG),yes)
 	CXXFLAGS += -O1 -g -fsanitize=address,undefined
@@ -67,6 +75,14 @@ endif
 
 all: $(EXE)
 
+build: $(EXE) $(NET)
+	cp $(EXE) stockfish
+
+$(NET):
+	curl -fsSL --retry 3 -o $@.part https://tests.stockfishchess.org/api/nn/$@
+	test "$$(sha256sum < $@.part | cut -c1-12)" = "$(word 2,$(subst -, ,$(basename $@)))"
+	mv $@.part $@
+
 $(EXE): $(OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
@@ -76,6 +92,8 @@ $(EXE): $(OBJS)
 -include $(OBJS:.o=.d)
 
 clean:
-	rm -f $(EXE) $(OBJS) $(OBJS:.o=.d)
+	rm -f $(EXE) stockfish $(OBJS) $(OBJS:.o=.d)
+
+.PHONY: all build clean
 
 .PHONY: all clean

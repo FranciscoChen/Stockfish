@@ -851,7 +851,7 @@ void Engine::bench(int nodes) {
     new_game();
     std::cerr << "\n==========================="
               << "\nTotal time (ms) : " << elapsed << "\nPlayouts searched  : " << total
-              << "\nQsearch nodes   : " << qnodes << "\nPlayouts/second    : "
+              << "\nNodes searched  : " << qnodes << "\nPlayouts/second    : "
               << total * 1000 / std::max<TimePoint>(1, elapsed) << "\nSignature       : " << signature
               << std::endl;
 }
