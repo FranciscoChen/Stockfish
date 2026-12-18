@@ -26,9 +26,9 @@ struct Param {
     X(SmartPruning, 133, 0, 1000)       /* x100; 0 disables */ \
     X(SatisficePct, 40, 5, 100)         /* % of optimum before a settled move may stop; 100 disables */ \
     X(SatisficeMargin, 30, 0, 300)      /* x1000: value drop below expectation still settled */ \
-    X(TimeMovesToGo, 30, 5, 100) \
+    X(TimeMovesToGo, 20, 5, 100) \
     X(TimeMaxRatio, 300, 100, 1000)     /* maximum / optimum, x100 */ \
-    X(MoveOverhead, 30, 0, 5000)        /* ms */
+    X(MoveOverhead, 10, 0, 5000)        /* ms, as Stockfish */
 
 enum ParamId {
 #define CHESSIL_ENUM(name, value, min, max) name,
