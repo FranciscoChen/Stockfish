@@ -19,7 +19,7 @@ class UCIEngine {
     static std::string move(Move m, bool chess960 = false);
     static Move        to_move(const Position& pos, std::string str);
     // Stockfish's fitted model: win probability, per mille, of internal value v.
-    static int win_rate_model(Value v, const Position& pos);
+    static double win_rate_model(Value v, const Position& pos);  // win probability, unrounded
 };
 
 void uci_loop(int argc, char* argv[]);

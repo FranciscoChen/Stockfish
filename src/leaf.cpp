@@ -4,6 +4,7 @@
 #include "leaf.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "evaluate.h"
 #include "movegen.h"
@@ -17,10 +18,19 @@ Leaf::Leaf(const Eval::NNUE::Network& net) :
     accumulators(std::make_unique<Eval::NNUE::AccumulatorStack>()),
     caches(std::make_unique<Eval::NNUE::AccumulatorCaches>(net)) {}
 
+// The WDL model is calibrated near equality, where centipawns are not, and
+// flat once a side is clearly winning, where centipawns still rank positions
+// (and fall as the 50-move count grows). Q keeps TailWeight of its range for
+// tanh(pawns / TailScale), so it still prefers +9 to +4 and progress to
+// shuffling, while a proven result stays above any evaluation.
 WDL to_wdl(Value v, const Position& pos) {
-    const float w = UCIEngine::win_rate_model(v, pos) / 1000.0f;
-    const float l = UCIEngine::win_rate_model(-v, pos) / 1000.0f;
-    return {w, 1.0f - w - l, l};
+    const float w    = UCIEngine::win_rate_model(v, pos);
+    const float l    = UCIEngine::win_rate_model(-v, pos);
+    const float tail = paramf(TailWeight, 1000);
+    const float q    = (1 - tail) * (w - l)
+                  + tail * std::tanh(UCIEngine::to_cp(v, pos) / (100 * paramf(TailScale, 100)));
+    const float d    = std::min(1 - w - l, 1 - std::abs(q));
+    return {(1 - d + q) / 2, d, (1 - d - q) / 2};
 }
 
 WDL Leaf::evaluate(Position& pos, int ply) {

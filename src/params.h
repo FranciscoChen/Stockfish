@@ -21,6 +21,8 @@ struct Param {
     X(PolicyBookPlies, 16, 0, 1000)     /* deepest game ply looked up */ \
     X(PolicyBookMix, 50, 0, 100)        /* % weight of a partial book */ \
     X(QSearchPlies, 16, 0, 32) \
+    X(TailWeight, 50, 0, 500)           /* x1000 of Q kept for centipawns; 0 disables */ \
+    X(TailScale, 500, 50, 3000)         /* pawns, x100 */ \
     X(SmartPruning, 133, 0, 1000)       /* x100; 0 disables */ \
     X(TimeMovesToGo, 30, 5, 100) \
     X(TimeMaxRatio, 300, 100, 1000)     /* maximum / optimum, x100 */ \

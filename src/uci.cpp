@@ -261,9 +261,9 @@ bool Uci::command(const std::string& line) {
 
 }  // namespace
 
-int UCIEngine::win_rate_model(Value v, const Position& pos) {
+double UCIEngine::win_rate_model(Value v, const Position& pos) {
     const auto [a, b] = win_rate_params(pos);
-    return int(0.5 + 1000 / (1 + std::exp((a - double(v)) / b)));
+    return 1 / (1 + std::exp((a - double(v)) / b));
 }
 
 int UCIEngine::to_cp(Value v, const Position& pos) {
