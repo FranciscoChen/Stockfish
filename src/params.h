@@ -24,6 +24,8 @@ struct Param {
     X(TailWeight, 50, 0, 500)           /* x1000 of Q kept for centipawns; 0 disables */ \
     X(TailScale, 500, 50, 3000)         /* pawns, x100 */ \
     X(SmartPruning, 133, 0, 1000)       /* x100; 0 disables */ \
+    X(SatisficePct, 40, 5, 100)         /* % of optimum before a settled move may stop; 100 disables */ \
+    X(SatisficeMargin, 30, 0, 300)      /* x1000: value drop below expectation still settled */ \
     X(TimeMovesToGo, 30, 5, 100) \
     X(TimeMaxRatio, 300, 100, 1000)     /* maximum / optimum, x100 */ \
     X(MoveOverhead, 30, 0, 5000)        /* ms */

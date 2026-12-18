@@ -91,6 +91,12 @@ class Engine {
 
     Limits            limits;
     TimePoint         optimum = 0, maximum = 0;
+    // Satisficing: the value each side's last move was expected to keep, from
+    // its side, and the most visited root move with the time it took the lead.
+    float             expectedQ[COLOR_NB]{2, 2};  // none yet
+    Move              leader      = Move::none();
+    double            playoutRate = 0;  // per ms, measured by the last search that ran 100 ms
+    TimePoint         leaderSince = 0;
     std::vector<Move> rootFilter;
     int               tbCardinality = 0;
     Move              instantMove   = Move::none();

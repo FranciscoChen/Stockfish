@@ -93,6 +93,7 @@ void Engine::new_game() {
     tree.clear();
     tree.values.clear();
     treeFen.clear();
+    expectedQ[WHITE] = expectedQ[BLACK] = 2;
 }
 
 bool Engine::set_position(const std::string& fen, const std::vector<std::string>& moves) {
@@ -246,6 +247,7 @@ void Engine::run() {
     // Time budget.
     const Color us = game.side_to_move();
     optimum = maximum = 0;
+    leader            = Move::none();
     if (limits.movetime)
         optimum = maximum = std::max<TimePoint>(1, limits.movetime - param(MoveOverhead));
     else if (limits.time[us])
@@ -320,6 +322,8 @@ void Engine::run() {
     if (running)
         join();
     treeFull = false;
+    if (const TimePoint spent = now() - limits.start; spent >= 100)
+        playoutRate = double(playouts()) / spent;
 
     if (limits.ponder)
     {
@@ -342,7 +346,11 @@ void Engine::run() {
     if (silent)
         return;
     if (!limits.ponder)
+    {
+        if (const u32 best = best_child(tree.root()))
+            expectedQ[game.side_to_move()] = tree.node(best).q();
         report();
+    }
 
     // The answer is for the GUI's position: under the predicted reply if pondering.
     Node* top = &tree.root();
@@ -396,13 +404,14 @@ bool Engine::should_stop(TimePoint elapsed) {
     // The two most visited root moves, and the best valued one.
     u32   bestN = 0, secondN = 0, mostVisited = 0, bestValued = 0;
     float bestQ = -2;
+    Move  first = Move::none();
     Edge* edges = tree.edges(root);
     for (int i = 0; root.state == EXPANDED && i < root.numEdges; ++i)
         if (const u32 c = edges[i].child)
         {
             const u32 n = tree.node(c).n;
             if (n > bestN)
-                secondN = bestN, bestN = n, mostVisited = c;
+                secondN = bestN, bestN = n, mostVisited = c, first = edges[i].move;
             else if (n > secondN)
                 secondN = n;
         }
@@ -411,6 +420,19 @@ bool Engine::should_stop(TimePoint elapsed) {
             if (tree.node(c).q() > bestQ)
                 bestQ = tree.node(c).q(), bestValued = c;
 
+    if (first != leader)
+        leader = first, leaderSince = elapsed;
+
+    // Satisficing: past SatisficePct of the optimum, play a move that is both the
+    // most visited and the best valued, has led for the latter half of the
+    // search, and keeps the value our last move expected (a reply we foresaw,
+    // or a gift). Surprises show as a new leader or a lower value, and get the
+    // full budget. The time saved stays on the clock for the moves that need it.
+    if (elapsed * 100 >= optimum * param(SatisficePct) && mostVisited == bestValued
+        && leaderSince * 2 <= elapsed
+        && tree.node(mostVisited).q() >= expectedQ[game.side_to_move()] - paramf(SatisficeMargin, 1000))
+        return true;
+
     // Past the optimum, keep going only while the most visited move is not the best valued.
     if (elapsed >= optimum)
         return mostVisited == bestValued;
@@ -418,7 +440,9 @@ bool Engine::should_stop(TimePoint elapsed) {
     // Lc0 smart pruning: stop once no other move can catch up in the remaining time.
     if (param(SmartPruning) && elapsed > 0)
     {
-        const double rate      = double(playouts()) / elapsed;
+        // The first milliseconds understate the rate (threads and caches warm
+        // up): a reused tree's lead would stop the search before it started.
+        const double rate      = std::max(double(playouts()) / elapsed, playoutRate);
         const double remaining = rate * (optimum - elapsed) * 100 / param(SmartPruning);
         if (bestN - secondN > remaining)
             return true;
