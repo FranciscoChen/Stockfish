@@ -294,7 +294,10 @@ void Engine::run() {
     TimePoint lastReport = 0;
     for (;;)
     {
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        // Wake every 2 ms, or at the deadline when it is nearer: in time trouble
+        // a move has only a few milliseconds.
+        const TimePoint left = maximum && !open_ended() ? maximum - (now() - limits.start) : 2;
+        std::this_thread::sleep_for(std::chrono::microseconds(std::clamp<TimePoint>(left * 1000, 50, 2000)));
         if (treeFull && running)
         {
             // An allocation failed and workers left between playouts: prune the
@@ -400,6 +403,8 @@ bool Engine::should_stop(TimePoint elapsed) {
         return false;
     if (elapsed >= maximum)
         return true;
+    if (limits.movetime)  // no clock to save time for: use all of it
+        return false;
 
     // The two most visited root moves, and the best valued one.
     u32   bestN = 0, secondN = 0, mostVisited = 0, bestValued = 0;
