@@ -26,7 +26,7 @@ NET      := nn-f12a5c2e781c.nnue
 
 # Stockfish's build interface, as the chessil.com admin tests use it:
 #   make -j1 build ARCH=x86-64-bmi2 COMP=gcc COMPCXX=g++-12 EXTRALDFLAGS=-static
-# builds src/stockfish, a copy of chessil, and fetches the network beside it.
+# builds src/chessil and fetches the network beside it.
 ifdef COMPCXX
 	CXX := $(COMPCXX)
 endif
@@ -104,7 +104,6 @@ endif
 all: $(EXE)
 
 build: $(EXE) $(NET)
-	cp $(EXE) stockfish$(suffix $(EXE))
 
 $(NET):
 	curl -fsSL --retry 3 -o $@.part https://tests.stockfishchess.org/api/nn/$@
@@ -120,6 +119,6 @@ $(EXE): $(OBJS)
 -include $(OBJS:.o=.d)
 
 clean:
-	rm -f $(EXE) stockfish stockfish.exe $(OBJS) $(OBJS:.o=.d)
+	rm -f $(EXE) $(OBJS) $(OBJS:.o=.d)
 
 .PHONY: all build clean
