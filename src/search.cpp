@@ -81,7 +81,7 @@ void Engine::set_hash(int megabytes) {
 bool Engine::load_network(const std::string& directory, const std::string& file) {
     wait();
     network.load(directory, file, evalFile);
-    tree.values.clear();
+    new_game();
     workersStale = true;
     const std::string wanted = file.empty() ? std::string(evalFile.defaultName) : file;
     return evalFile.current && evalFile.current->string() == wanted;
@@ -118,23 +118,27 @@ bool Engine::set_position(const std::string& fen, const std::vector<std::string>
 // and the reply), rewrites the game as the tree's FEN and moves. Pondering,
 // tree reuse and repetition detection then work as with a move list.
 void Engine::rebase() {
-    if (treeFen.empty()
-        || (treeFen == gameFen && treeLine.size() <= gameLine.size()
-            && std::equal(treeLine.begin(), treeLine.end(), gameLine.begin())))
+    // A supplied move list already describes the history. For a bare FEN,
+    // key() alone groups multiple clocks and ignores the move number.
+    if (treeFen.empty() || !gameLine.empty() || (treeFen == gameFen && treeLine.empty()))
         return;
     auto from = std::make_unique<Position>();
+    auto matches = [&] {
+        return from->key() == game.key() && from->rule50_count() == game.rule50_count()
+            && from->game_ply() == game.game_ply();
+    };
     from->set(treeFen, false);
     for (Move m : treeLine)
         from->do_move(m);
     std::vector<Move> path;  // from the base
     for (usize i = treeLine.size();; ++i)
     {
-        if (from->key() == game.key())
+        if (matches())
             break;
         if (i == rootLine.size())
         {
             auto reach = [&](auto& self, int depth) -> bool {
-                if (from->key() == game.key())
+                if (matches())
                     return true;
                 if (!depth)
                     return false;
@@ -170,7 +174,9 @@ void Engine::rebase() {
 // command already passed. The tree finds any position below its base.
 void Engine::move_tree_to(usize plies) {
     const std::vector<Move> target(gameLine.begin(), gameLine.begin() + plies);
-    const bool              held = treeFen == gameFen && treeLine.size() <= plies
+    // A previous searchmoves / DTZ filter may have omitted legal edges or
+    // produced a proof valid only for the restricted set of moves.
+    const bool              held = rootFilter.empty() && treeFen == gameFen && treeLine.size() <= plies
                     && std::equal(treeLine.begin(), treeLine.end(), target.begin())
                     && tree.reroot({target.begin() + treeLine.size(), target.end()});
     rootLine = target;
@@ -239,8 +245,10 @@ void Engine::run() {
             tbCardinality = config.cardinality;
         }
     }
-    if (!rootFilter.empty() && tree.root().state == EXPANDED)
-        clear_tree();  // the root's edges must be rebuilt from the filter
+    // An exact tablebase leaf has no edges from which to choose a root move.
+    if ((!rootFilter.empty() && tree.root().state == EXPANDED)
+        || (tree.root().state != EXPANDED && tree.root().proven != UNPROVEN))
+        clear_tree();
     instantMove = legal.size() == 1 ? *legal.begin() : rootFilter.size() == 1 ? rootFilter[0] : Move::none();
 
     // Time budget.
@@ -627,6 +635,8 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
 
     if (ply > 0 && pos.is_draw(ply))
         return prove(PROVEN_DRAW, true);
+    if (ply > 0 && insufficient_material(pos))
+        return prove(PROVEN_DRAW, false);
 
     Move  list[MAX_MOVES];
     int   count = int(generate<ALL>(pos, list) - list);
@@ -663,9 +673,10 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
             x = -v.q(), d = v.d;
             tree.values.store(value_key(pos), x, d);
 
-            // The qsearch also valued its best capture's position exactly: keep
-            // it, so expanding this node visits that move first, for free.
-            if ((leaf.qsearchBest = w.leaf.best))
+            // Always retain the move for ordering. Only seed the child's
+            // full-depth cache entry when no line hit the shorter horizon.
+            leaf.qsearchBest = w.leaf.best;
+            if (leaf.qsearchBest && w.leaf.childReusable)
             {
                 const WDL c = w.leaf.bestChild;
                 w.leaf.do_move(pos, w.leaf.best);
@@ -766,6 +777,10 @@ void Engine::backup(Worker& w, float x, float d) {
     {
         Node& n = *w.path[i];
         lock(n);
+        // The last child needed to prove a draw may itself be a losing move.
+        // Above a solved node back up the proof, as the selfplay worker does.
+        if (const u8 p = n.proven.load(std::memory_order_relaxed))
+            x = float(int(p) - 2), d = p == PROVEN_DRAW;
         const u32    visits = n.n.load(std::memory_order_relaxed) + 1;
         const double wl     = n.wl.load(std::memory_order_relaxed);
         const float  dr     = n.d.load(std::memory_order_relaxed);

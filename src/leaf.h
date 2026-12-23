@@ -32,6 +32,17 @@ struct AstraWeights {
 bool load_astra(const std::string& file);
 const AstraWeights* astra();
 
+// Material-only dead positions. Two knights can still mate with cooperation.
+inline bool insufficient_material(const Position& pos) {
+    if (pos.pieces(PAWN, ROOK, QUEEN))
+        return false;
+    const Bitboard bishops = pos.pieces(BISHOP);
+    if (!more_than_one(bishops | pos.pieces(KNIGHT)))
+        return true;
+    constexpr Bitboard dark = 0xaa55aa55aa55aa55ULL;
+    return !pos.pieces(KNIGHT) && (!(bishops & dark) || !(bishops & ~dark));
+}
+
 // One per search thread. Moves go through do_move/undo_move so the NNUE
 // accumulators, or the pair's states, follow the board incrementally: a
 // playout only updates the plies where its path differs from the previous one.
@@ -58,11 +69,12 @@ class Leaf {
 
     // Quiescence value of pos for the side to move; ply is the distance from
     // the search root and bounds the total depth. When a move beats standing
-    // pat, best is that move and bestChild the value it leads to, exact at the
-    // root of the search, for the side to move after it; otherwise none.
+    // pat, bestChild is the resulting value for the next side to move.
+    // A standalone child gets one more ply, so reuse requires an untruncated search.
     WDL evaluate(Position& pos, int ply);
     Move best = Move::none();
     WDL  bestChild{};
+    bool childReusable = false;
 
     u64 qnodes = 0;
 

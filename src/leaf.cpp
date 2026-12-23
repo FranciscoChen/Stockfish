@@ -17,8 +17,6 @@
 namespace Stockfish {
 
 namespace {
-const AstraWeights* Astra  = nullptr;  // the pair in use, if any
-bool                Chosen = false;    // by load_astra; else the embedded one
 std::unique_ptr<AstraWeights> Loaded;  // one read from a file
 
 const AstraWeights* embedded() {
@@ -31,14 +29,29 @@ const AstraWeights* embedded() {
     return pair.get();
 }
 
+// UCI changes this only after joining workers. First access may be concurrent.
+const AstraWeights*& selected() {
+    static const AstraWeights* pair = embedded();
+    return pair;
+}
+
+// Outside check, prove a legal move exists cheaply before generating the full list.
+bool stalemate(const Position& pos) {
+    const Color us = pos.side_to_move();
+    if (pawn_single_push_bb(us, pos.pieces(us, PAWN) & ~pos.blockers_for_king(us)) & ~pos.pieces())
+        return false;
+    if (Attacks::attacks_bb(KING, pos.square<KING>(us)) & ~pos.pieces(us) & ~pos.threats_by(ALL_PIECES))
+        return false;
+    return !MoveList<ALL>(pos).size();
+}
+
 }  // namespace
 
 bool load_astra(const std::string& file) {
-    Chosen = true;
     if (file == "<none>")
-        return Astra = nullptr, true;
+        return selected() = nullptr, true;
     if (file.empty() || file == "<embedded>")
-        return Astra = embedded(), true;
+        return selected() = embedded(), true;
     auto  w = std::make_unique<AstraWeights>();
     FILE* f = std::fopen(file.c_str(), "rb");
     const bool ok = f && astra63::readPair(f, w->contact, w->race);
@@ -47,23 +60,21 @@ bool load_astra(const std::string& file) {
     if (!ok)
         return false;
     Loaded = std::move(w);
-    Astra  = Loaded.get();
+    selected() = Loaded.get();
     return true;
 }
 
 const AstraWeights* astra() {
-    if (!Chosen)
-        Astra = embedded(), Chosen = true;
-    return Astra;
+    return selected();
 }
 
 Leaf::Leaf(const Eval::NNUE::Network& net) :
-    network(net),
-    accumulators(std::make_unique<Eval::NNUE::AccumulatorStack>()),
-    caches(std::make_unique<Eval::NNUE::AccumulatorCaches>(net)),
     boards(MAX_PLY + 2),
     states(MAX_PLY + 2),
-    ready(MAX_PLY + 2) {}
+    ready(MAX_PLY + 2),
+    network(net),
+    accumulators(std::make_unique<Eval::NNUE::AccumulatorStack>()),
+    caches(std::make_unique<Eval::NNUE::AccumulatorCaches>(net)) {}
 
 void Leaf::set_board(int i, const Position& pos) {
     Net::Board& b = boards[i];
@@ -107,6 +118,7 @@ WDL to_wdl(Value v, const Position& pos) {
 
 WDL Leaf::evaluate(Position& pos, int ply) {
     best = Move::none();
+    childReusable = true;
     if (weights)
     {
         const WDL v = qsearch_pair(pos, -2, 2, ply, 0);
@@ -129,7 +141,10 @@ Value Leaf::qsearch(Position& pos, Value alpha, Value beta, int ply, int qply) {
     const bool inCheck = pos.checkers();
 
     if (ply >= MAX_PLY - 2 || qply >= param(QSearchPlies))
+    {
+        childReusable = false;
         return inCheck ? VALUE_DRAW : Eval::evaluate(network, pos, *accumulators, *caches);
+    }
 
     Value best = -VALUE_INFINITE;
     if (!inCheck)
@@ -190,8 +205,19 @@ WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply
     ++qnodes;
     const bool inCheck = pos.checkers();
 
+    // Recursion bypasses the tree's terminal tests. Checkmate takes priority
+    // over the halfmove clock, including on the last allowed quiescence ply.
+    if (insufficient_material(pos) || (!inCheck && stalemate(pos)))
+        return {0, 1, 0};
+    if (pos.rule50_count() >= 100)
+        return inCheck && !MoveList<EVASIONS>(pos).size() ? WDL{0, 0, 1} : WDL{0, 1, 0};
     if (ply >= MAX_PLY - 2 || qply >= param(QSearchPlies))
+    {
+        if (inCheck && !MoveList<EVASIONS>(pos).size())
+            return {0, 0, 1};
+        childReusable = false;
         return pair_value(pos);
+    }
 
     WDL   best{0, 0, 1};
     float bestQ = -2;

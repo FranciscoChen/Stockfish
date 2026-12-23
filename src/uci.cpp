@@ -68,9 +68,6 @@ class Uci {
         directory(CommandLine::get_binary_directory(argv0).string()),
         engine(std::make_unique<Engine>()) {
         networkReady = engine->load_network(directory, evalFile);
-        if (!networkReady)
-            sync_cout << "info string ERROR: network " << evalFile
-                      << " not found; set EvalFile to its full path" << sync_endl;
         load_book(PolicyBookDefault);
     }
 
@@ -134,9 +131,15 @@ void Uci::setoption(std::istringstream& is) {
                   << evalFile << sync_endl;
     }
     else if (name == "SyzygyPath")
+    {
+        engine->new_game();
         engine->set_syzygy(value == "<empty>" ? "" : value);
+    }
     else if (name == "SyzygyProbeLimit")
+    {
+        engine->new_game();
         engine->tbOptions.probeLimit = std::stoi(value);
+    }
     else if (name == "PolicyBook")
         load_book(value);
     else if (name == "AstraPair")  // <embedded>, a pair.bin, or <none> for Stockfish's NNUE
@@ -150,13 +153,22 @@ void Uci::setoption(std::istringstream& is) {
     else if (name == "Ponder")
         ;  // the GUI decides with go ponder
     else if (name == "Syzygy50MoveRule")
+    {
+        engine->new_game();
         engine->tbOptions.rule50 = value == "true";
+    }
     else
     {
         for (Param& p : params)
             if (name == p.name)
             {
-                p.value = std::clamp(std::stoi(value), p.min, p.max);
+                const int next = std::clamp(std::stoi(value), p.min, p.max);
+                if (p.value == next)
+                    return;
+                engine->wait();
+                if (name == "QSearchPlies" || name == "TailWeight" || name == "TailScale")
+                    engine->new_game();
+                p.value = next;
                 return;
             }
         sync_cout << "info string ERROR: no such option: " << name << sync_endl;
