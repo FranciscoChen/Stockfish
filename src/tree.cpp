@@ -25,15 +25,17 @@ void Tree::resize(usize megabytes) {
 void ValueCache::resize(usize entries) {
     while (entries & (entries - 1))
         entries &= entries - 1;
-    table.reset();
-    table = std::make_unique<Entry[]>(entries);
-    mask  = entries - 1;
+    entries = std::max<usize>(entries, 4);
+    lines.reset();
+    lines = make_unique_large_page<Line[]>(entries / 4);
+    mask  = entries / 4 - 1;
     clear();
 }
 
 void ValueCache::clear() {
     for (u64 i = 0; i <= mask; ++i)
-        table[i].check.store(0, std::memory_order_relaxed), table[i].data.store(~0ULL, std::memory_order_relaxed);
+        for (Entry& e : lines[i].entry)
+            e.check.store(0, std::memory_order_relaxed), e.data.store(~0ULL, std::memory_order_relaxed);
 }
 
 void Tree::clear() {

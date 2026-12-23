@@ -7,7 +7,6 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
-#include <numeric>
 #include <sstream>
 
 #include "movegen.h"
@@ -458,7 +457,7 @@ bool Engine::should_stop(TimePoint elapsed) {
 void Engine::work(Worker& w) {
     w.pos.set(game.fen(), false);
     w.pos.copy_state_infos(game);
-    w.leaf.reset();
+    w.leaf.reset(w.pos);
     w.applied.clear();
 
     while (!stopWorkers)
@@ -523,43 +522,54 @@ bool Engine::select(Worker& w) {
         const float base    = float(param(CPuctBase));
         const float cpuct   = paramf(CPuct, 1000) + paramf(CPuctFactor, 1000) * std::log((n + base) / base);
         const float puct    = cpuct * std::sqrt(float(visits));
-        float       visited = 0;
-        for (int i = 0; i < node->numEdges; ++i)
+        // One pass over the children, each read once. A child without visits
+        // is valued at the first-play urgency, which needs the policy mass
+        // visited: its score is finished after the pass, with the same
+        // arithmetic, so the choice is the same as scoring in a second pass.
+        float visited = 0, score[MAX_MOVES];
+        int   pending[MAX_MOVES], np = 0, end = 0, win = -1;
+        bool  unvisited = false;
+        for (; end < node->numEdges; ++end)
         {
-            const u32 c = edges[i].child.load(std::memory_order_acquire);
-            if (!c)
-                break;
-            if (tree.node(c).n.load(std::memory_order_relaxed))
-                visited += edges[i].prior / 65535.0f;
-        }
-        const float fpu = -node->q() - paramf(FpuReduction, 1000) * std::sqrt(visited);
-
-        int   best      = 0;
-        float bestScore = -1e9f;
-        for (int i = 0; i < node->numEdges; ++i)
-        {
-            const float prior = edges[i].prior / 65535.0f;
-            const u32   c     = edges[i].child.load(std::memory_order_acquire);
+            const float prior = edges[end].prior / 65535.0f;
+            const u32   c     = edges[end].child.load(std::memory_order_acquire);
             if (!c)
             {
-                // Unvisited edges are sorted by prior: only the first can win.
-                if (fpu + puct * prior > bestScore)
-                    best = i;
+                unvisited = true;  // unvisited edges are sorted by prior: only the first can win
                 break;
             }
-            const Node& child = tree.node(c);
+            const Node& child  = tree.node(c);
             const u8    proven = child.proven.load(std::memory_order_relaxed);
             if (proven == PROVEN_WIN)
             {
-                best = i;
+                win = end;
                 break;
             }
-            const u32   cn    = child.n.load(std::memory_order_relaxed);
-            const u32   cf    = child.inFlight.load(std::memory_order_relaxed);
-            const float q     = cn || proven ? child.q() : fpu;
-            const float score = q + puct * prior / (1 + cn + cf);
-            if (score > bestScore)
-                bestScore = score, best = i;
+            const u32 cn = child.n.load(std::memory_order_relaxed);
+            const u32 cf = child.inFlight.load(std::memory_order_relaxed);
+            if (cn)
+                visited += prior;
+            const float u = puct * prior / (1 + cn + cf);
+            if (cn || proven)
+                score[end] = child.q() + u;
+            else
+                score[end] = u, pending[np++] = end;
+        }
+        const float fpu = -node->q() - paramf(FpuReduction, 1000) * std::sqrt(visited);
+        for (int k = 0; k < np; ++k)
+            score[pending[k]] = fpu + score[pending[k]];
+
+        int best = 0;
+        if (win >= 0)
+            best = win;
+        else
+        {
+            float bestScore = -1e9f;
+            for (int i = 0; i < end; ++i)
+                if (score[i] > bestScore)
+                    bestScore = score[i], best = i;
+            if (unvisited && fpu + puct * (edges[end].prior / 65535.0f) > bestScore)
+                best = end;
         }
 
         Edge& edge  = edges[best];
@@ -671,12 +681,19 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
     policy_priors(pos, list, count, priors);
     // Edges by prior, after the first visit's best capture: its value is known,
     // so this playout visits it first (children always fill a prefix of the edges).
-    int order[MAX_MOVES];
-    std::iota(order, order + count, 0);
-    std::stable_sort(order, order + count, [&](int a, int b) {
+    // A stable insertion sort: few moves, and no buffer to allocate as std::stable_sort's.
+    int  order[MAX_MOVES];
+    auto before = [&](int a, int b) {
         const bool qa = list[a] == leaf.qsearchBest, qb = list[b] == leaf.qsearchBest;
         return qa != qb ? qa : priors[a] > priors[b];
-    });
+    };
+    for (int i = 0; i < count; ++i)
+    {
+        int k = i;
+        for (; k > 0 && before(i, order[k - 1]); --k)
+            order[k] = order[k - 1];
+        order[k] = i;
+    }
 
     const u32 offset = tree.new_edges(count);
     const u32 child  = offset ? tree.new_node() : 0;

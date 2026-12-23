@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Leaf evaluation: NNUE quiescence search, mapped to win/draw/loss.
+// Leaf evaluation: a quiescence search over the Astra pair's win/draw/loss
+// (the value net phase 2 trains), or over Stockfish's NNUE mapped to WDL.
 #ifndef LEAF_H_INCLUDED
 #define LEAF_H_INCLUDED
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "nnue/network.h"
 #include "nnue/nnue_accumulator.h"
 #include "position.h"
 #include "types.h"
+#include "astra/stack.h"
 
 namespace Stockfish {
 
@@ -18,21 +22,38 @@ struct WDL {
     float q() const { return w - l; }
 };
 
+// The Astra pair: contacts then race, as phase 2's astra/pair.bin.
+struct AstraWeights {
+    astra63::Network contact, race;
+    astra63::Pair    pair() const { return {contact, race}; }
+};
+// The pair leaves are valued by: the embedded one, one loaded from a file
+// (UCI AstraPair), or none (<none>: Stockfish's NNUE). False if the file is unusable.
+bool load_astra(const std::string& file);
+const AstraWeights* astra();
+
 // One per search thread. Moves go through do_move/undo_move so the NNUE
-// accumulators follow the board incrementally: a playout only updates the
-// plies where its path differs from the previous one.
+// accumulators, or the pair's states, follow the board incrementally: a
+// playout only updates the plies where its path differs from the previous one.
 class Leaf {
    public:
     explicit Leaf(const Eval::NNUE::Network& network);
 
-    void reset() { accumulators->reset(); }
+    void reset(const Position& pos) {
+        accumulators->reset();
+        weights = astra();
+        depth   = 0;
+        set_board(0, pos);
+    }
     void do_move(Position& pos, Move m) {
         Dirties& dirties = accumulators->push(pos);
         pos.do_move(m, pos.gives_check(m), dirties);
+        set_board(++depth, pos);
     }
     void undo_move(Position& pos, Move m) {
         pos.undo_move(m);
         accumulators->pop();
+        --depth;
     }
 
     // Quiescence value of pos for the side to move; ply is the distance from
@@ -47,6 +68,17 @@ class Leaf {
 
    private:
     Value qsearch(Position& pos, Value alpha, Value beta, int ply, int qply);
+    WDL   qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply);
+    WDL   pair_value(const Position& pos);
+    void  set_board(int i, const Position& pos);
+
+    // The pair's boards and states by depth below the search root; a state
+    // is computed when first needed, from the deepest ready one above it.
+    std::vector<Net::Board>          boards;
+    std::vector<astra63::PairState>  states;
+    std::vector<char>                ready;
+    int                              depth   = 0;
+    const AstraWeights*              weights = nullptr;
 
     const Eval::NNUE::Network&                   network;
     std::unique_ptr<Eval::NNUE::AccumulatorStack>  accumulators;

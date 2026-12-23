@@ -4,6 +4,10 @@
 #include <algorithm>
 #include <cmath>
 #include <fstream>
+#ifdef CHESSIL_SELFPLAY
+    #include <atomic>
+    #include <mutex>
+#endif
 #include <vector>
 
 #include "params.h"
@@ -102,7 +106,34 @@ bool load_policy_book(const std::string& path) {
 // A book holding every legal move is a policy (the BT4 book) and is used as
 // is; one holding some, like most Polyglot books, is blended with the table
 // so the moves it leaves out keep their table priors.
+#ifdef CHESSIL_SELFPLAY
+// Training mode: the table can be replaced while selfplay threads read it.
+// Two buffers: a load fills the one not in use, then switches. (A reader
+// slower than two loads, minutes apart, would see a mix: harmless.)
+namespace {
+alignas(64) i8          Tables[2][sizeof(PolicyWeights)];
+std::atomic<const i8*>  Current{PolicyWeights};
+std::mutex              LoadMutex;
+int                     NextTable = 0;
+}  // namespace
+
+bool load_policy_table(const std::string& path) {
+    std::lock_guard<std::mutex> hold(LoadMutex);
+    std::ifstream file(path, std::ios::binary);
+    i8*           next = Tables[NextTable];
+    if (!file.read(reinterpret_cast<char*>(next), sizeof(PolicyWeights)) || file.peek() != EOF)
+        return false;
+    Current.store(next, std::memory_order_release);
+    NextTable ^= 1;
+    return true;
+}
+
+void policy_priors(const Position& pos, const Move* moves, int n, float* out, int temp) {
+    const i8* Weights = Current.load(std::memory_order_acquire);
+#else
+    #define Weights PolicyWeights
 void policy_priors(const Position& pos, const Move* moves, int n, float* out) {
+#endif
     float     fromBook[MAX_MOVES];
     const int held = book_priors(pos, moves, n, fromBook);
     if (held == n)
@@ -111,14 +142,18 @@ void policy_priors(const Position& pos, const Move* moves, int n, float* out) {
         return;
     }
     const PolicyFeatures features(pos);
+#ifdef CHESSIL_SELFPLAY
+    const float          scale = 1.0f / (32 * (temp > 0 ? temp / 100.0f : paramf(PolicyTemp, 100)));
+#else
     const float          scale = 1.0f / (32 * paramf(PolicyTemp, 100));
+#endif
     float                best  = -1e9f;
 
     for (int i = 0; i < n; ++i)
     {
         int sum = 0;
         for (int index : features(moves[i]))
-            sum += PolicyWeights[index];
+            sum += Weights[index];
         best = std::max(best, out[i] = sum * scale);
     }
 

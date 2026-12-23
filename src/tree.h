@@ -10,6 +10,8 @@
 #include <memory>
 #include <vector>
 
+#include "memory.h"
+#include "misc.h"
 #include "types.h"
 
 namespace Stockfish {
@@ -71,33 +73,56 @@ struct Node {
 // moves: a new node whose position was valued anywhere skips its quiescence
 // search. The key must cover everything the value depends on. Lock-free: an
 // entry counts only if its check word is the key xor the data stored with it.
+// Four entries share a 64-byte line, on large pages where the system has them:
+// a probe reads one line, which prefetch() can start early. A new key replaces
+// an empty entry, else one picked by its own high bits.
 class ValueCache {
    public:
-    void resize(usize entries);  // rounded down to a power of two
+    void resize(usize entries);  // rounded down to a power of two, at least 4
     void clear();
+    // Non-temporal: a line is read once, and should not evict the networks.
+    void prefetch(u64 key) const { Stockfish::prefetch<PrefetchRw::READ, PrefetchLoc::NONE>(&lines[key & mask]); }
 
     bool probe(u64 key, float& x, float& d) const {
-        const Entry& e    = table[key & mask];
-        const u64    data = e.data.load(std::memory_order_relaxed);
-        if ((e.check.load(std::memory_order_relaxed) ^ data) != key)
-            return false;
-        std::memcpy(&x, &data, 4), std::memcpy(&d, reinterpret_cast<const char*>(&data) + 4, 4);
-        return true;
+        for (const Entry& e : lines[key & mask].entry)
+        {
+            const u64 data = e.data.load(std::memory_order_relaxed);
+            if ((e.check.load(std::memory_order_relaxed) ^ data) == key)
+            {
+                std::memcpy(&x, &data, 4), std::memcpy(&d, reinterpret_cast<const char*>(&data) + 4, 4);
+                return true;
+            }
+        }
+        return false;
     }
     void store(u64 key, float x, float d) {
-        Entry&    e    = table[key & mask];
-        u64       data;
+        Line& line = lines[key & mask];
+        Entry* e   = &line.entry[key >> 62];
+        for (Entry& f : line.entry)
+        {
+            const u64 stored = f.check.load(std::memory_order_relaxed) ^ f.data.load(std::memory_order_relaxed);
+            if (stored == key || stored == Empty)
+            {
+                e = &f;
+                break;
+            }
+        }
+        u64 data;
         std::memcpy(&data, &x, 4), std::memcpy(reinterpret_cast<char*>(&data) + 4, &d, 4);
-        e.check.store(key ^ data, std::memory_order_relaxed);
-        e.data.store(data, std::memory_order_relaxed);
+        e->check.store(key ^ data, std::memory_order_relaxed);
+        e->data.store(data, std::memory_order_relaxed);
     }
 
    private:
+    static constexpr u64 Empty = ~0ULL;  // check 0, data all ones
     struct Entry {
         std::atomic<u64> check, data;
     };
-    std::unique_ptr<Entry[]> table;
-    u64                      mask = 0;
+    struct alignas(64) Line {
+        Entry entry[4];
+    };
+    LargePagePtr<Line[]> lines;
+    u64                  mask = 0;  // of line indices
 };
 
 // One arena of 8-byte slots: nodes (4 slots) grow up from the bottom, edge

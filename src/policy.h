@@ -8,26 +8,68 @@
 #include <array>
 #include <string>
 
+#include "attacks.h"
 #include "bitboard.h"
 #include "position.h"
 #include "types.h"
 
 namespace Stockfish {
 
+// The squares each piece can move to from each square, by the side to move,
+// and where that piece's run of slots starts in lookup 0: a move indexes only
+// destinations it can reach, so no slot is unreachable.
+inline constexpr auto PolicyReach = []() constexpr {
+    struct {
+        Bitboard to[6][64];
+        u16      offset[6][64];
+        int      size;
+    } r{};
+    int offset = 0;
+    for (int piece = 0; piece < 6; ++piece)
+        for (int s = 0; s < 64; ++s)
+        {
+            Bitboard b = 0;
+            if (piece == 0)
+            {
+                if (s >= 8 && s < 56)
+                    b = Attacks::PseudoAttacks[WHITE][s] | Bitboard(1) << (s + 8)
+                      | (s < 16 ? Bitboard(1) << (s + 16) : 0);
+            }
+            else
+                b = Attacks::PseudoAttacks[piece + PAWN][s] | (piece == 5 && s == 4 ? 0x44 : 0);  // castling to c1/g1
+            r.to[piece][s]     = b;
+            r.offset[piece][s] = u16(offset);
+            for (; b; b &= b - 1)
+                ++offset;
+        }
+    r.size = offset;
+    return r;
+}();
+
 // Everything is from the side to move's view (ranks flipped for Black).
-// Lookups 0-4 are the L5 quiet table, laid out as its raw 180 KiB file;
-// lookup 5 adds what captures and promotions need.
+// Lookups 0-4 are the L5 quiet table's features, lookup 5 adds what captures
+// and promotions need. Only slots some legal move can index are stored.
 class PolicyFeatures {
    public:
     static constexpr int Lookups = 6;
     static constexpr int Kinds   = 14;  // quiet, capture P..Q, promotion N..Q, capture-promotion N..Q
-    static constexpr int Size    = 184320 + 4 * 6 * Kinds * 2 * 64;  // 227,328 bytes
+    static constexpr int PieceKinds = Kinds + 5 * 6;  // only pawns promote
+    // Phase buckets (by piece count) of lookups 0, 1 and 3; the others use 4.
+#ifndef POLICY_PHASES
+    #define POLICY_PHASES 16, 1, 3
+#endif
+    static constexpr int Phases[3] = {POLICY_PHASES};
+    static constexpr int L0 = (Phases[0] * PolicyReach.size + 63) / 64 * 64;  // phase x piece x from x reachable to
+    static constexpr int L1 = L0, L2 = L1 + Phases[1] * 24576, L3 = L2 + 24576;
+    static constexpr int L4 = L3 + Phases[2] * 24576, L5 = L4 + 12288;
+    static constexpr int Size = L5 + 4 * PieceKinds * 2 * 64;
 
     explicit PolicyFeatures(const Position& p) :
         pos(p),
         us(p.side_to_move()),
         flip(us == WHITE ? 0 : 56),
-        phase((p.count<ALL_PIECES>() - 1) / 8),
+        pieces(p.count<ALL_PIECES>() - 1),
+        phase(pieces / 8),
         theirKing(384 * (int(p.square<KING>(~us)) ^ flip)),
         cover(us == WHITE ? pawn_attacks_bb<WHITE>(p.pieces(us, PAWN))
                           : pawn_attacks_bb<BLACK>(p.pieces(us, PAWN))),
@@ -45,15 +87,20 @@ class PolicyFeatures {
         const int a      = risk(m.from_sq()), b = risk(to);
         const int danger = (a & 3) + 4 * bool(a & 60);
         const int group  = 6 * phase + piece;
-        return {64 * (384 * phase + src) + t,
-                98304 + theirKing + dst,
-                122880 + 64 * src + a,
-                147456 + 64 * dst + b,
-                172032 + 512 * group + 64 * danger + b,
-                184320 + 64 * (2 * (Kinds * group + kind(m, castle)) + pos.gives_check(m)) + b};
+        const int from   = int(m.from_sq()) ^ flip;
+        const int row    = piece ? Kinds + 6 * (piece - 1) + kind(m, castle) : kind(m, castle);
+        return {bucket(0) * PolicyReach.size + PolicyReach.offset[piece][from]
+                  + popcount(PolicyReach.to[piece][from] & ((Bitboard(1) << t) - 1)),
+                L1 + 24576 * bucket(1) + theirKing + dst,
+                L2 + 64 * src + a,
+                L3 + 24576 * bucket(2) + 64 * dst + b,
+                L4 + 512 * group + 64 * danger + b,
+                L5 + 64 * (2 * (PieceKinds * phase + row) + pos.gives_check(m)) + b};
     }
 
    private:
+    int bucket(int i) const { return pieces * Phases[i] / 32; }
+
     // Which enemy piece types attack s, and whether our pawns defend it.
     int risk(Square s) const {
         return bool(enemy[0] & s) + 2 * bool(cover & s) + 4 * bool(enemy[1] & s)
@@ -71,14 +118,24 @@ class PolicyFeatures {
 
     const Position& pos;
     const Color     us;
-    const int       flip, phase, theirKing;
+    const int       flip, pieces, phase, theirKing;
     const Bitboard  cover;
     const Bitboard  enemy[5];
 };
 
 // Fills out[i] with the prior of moves[i]; the priors sum to 1. Positions in
 // the BT4 policy book get BT4's own priors, others the table's.
+#ifdef CHESSIL_SELFPLAY
+// temp (x100) replaces PolicyTemp for the table's priors when positive.
+void policy_priors(const Position& pos, const Move* moves, int n, float* out, int temp = 0);
+
+// Replaces the table with a raw table file (policy_train's table.bin, the
+// same int8 layout). Returns false, changing nothing, if the file is not a
+// whole table. Not safe while a search runs.
+bool load_policy_table(const std::string& path);
+#else
 void policy_priors(const Position& pos, const Move* moves, int n, float* out);
+#endif
 
 // The BT4-it332 policy book (Polyglot, tools/policy-book in chessil.com): raw
 // BT4 priors over all legal moves of opening positions up to ply 16. An empty

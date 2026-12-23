@@ -18,10 +18,13 @@
 #include "params.h"
 #include "position.h"
 #include "search.h"
+#include "selfplay.h"
 
 namespace Stockfish {
 
 namespace {
+
+int hashMB = 256;  // the Hash option: the engine's tree, or selfplay's game trees
 
 struct WinRateParams {
     double a, b;
@@ -104,7 +107,8 @@ void Uci::options() {
               << "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
               << "option name Syzygy50MoveRule type check default true\n"
               << "option name Ponder type check default false\n"
-              << "option name PolicyBook type string default " << PolicyBookDefault << "\n";
+              << "option name PolicyBook type string default " << PolicyBookDefault << "\n"
+              << "option name AstraPair type string default <embedded>\n";
     for (const Param& p : params)
         std::cout << "option name " << p.name << " type spin default " << p.value << " min "
                   << p.min << " max " << p.max << "\n";
@@ -121,7 +125,7 @@ void Uci::setoption(std::istringstream& is) {
     if (name == "Threads")
         engine->set_threads(std::max(1, std::stoi(value)));
     else if (name == "Hash")
-        engine->set_hash(std::max(16, std::stoi(value)));
+        engine->set_hash(hashMB = std::max(16, std::stoi(value)));
     else if (name == "EvalFile")
     {
         evalFile     = value;
@@ -135,6 +139,14 @@ void Uci::setoption(std::istringstream& is) {
         engine->tbOptions.probeLimit = std::stoi(value);
     else if (name == "PolicyBook")
         load_book(value);
+    else if (name == "AstraPair")  // <embedded>, a pair.bin, or <none> for Stockfish's NNUE
+    {
+        engine->wait();
+        const bool ok = load_astra(value);
+        engine->new_game();
+        sync_cout << "info string " << (ok ? "leaves valued by the Astra pair " : "ERROR: cannot load Astra pair ")
+                  << value << (ok && !astra() ? " (none: NNUE)" : "") << sync_endl;
+    }
     else if (name == "Ponder")
         ;  // the GUI decides with go ponder
     else if (name == "Syzygy50MoveRule")
@@ -199,7 +211,7 @@ void Uci::go(std::istringstream& is) {
         else if (token == "ponder")
             limits.ponder = true;
 
-    if (!networkReady)
+    if (!networkReady && !astra())  // the pair needs no NNUE
     {
         sync_cout << "info string ERROR: no network loaded" << sync_endl;
         sync_cout << "bestmove 0000" << sync_endl;
@@ -245,6 +257,30 @@ bool Uci::command(const std::string& line) {
         is >> nodes;
         engine->bench(nodes);
     }
+#ifdef CHESSIL_SELFPLAY
+    else if (token == "selfplay")  // training mode: selfplay [sims N] [frc PCT]
+    {                              //   [threads N] [policy FILE] [net FILE] [games N] [seed N] [values MB]
+        SelfPlayConfig config;
+        for (std::string key; is >> key;)
+        {
+            if (key == "sims") is >> config.sims;
+            else if (key == "check") is >> config.check;
+            else if (key == "reuse") is >> config.reuse;
+            else if (key == "net") is >> config.netFile;
+            else if (key == "frc") is >> config.frcPct;
+            else if (key == "threads") is >> config.threads;
+            else if (key == "policy") is >> config.policyFile;
+            else if (key == "games") is >> config.games;
+            else if (key == "seed") is >> config.seed;
+            else if (key == "values") is >> config.valuesMB;
+            else if (key == "noise") is >> config.noise;
+        }
+        config.hashMB = hashMB;  // the games' trees take the engine's Hash
+        engine->set_hash(16);
+        engine->wait();
+        selfplay(config);
+    }
+#endif
     else if (token == "perft")
     {
         int depth = 1;
