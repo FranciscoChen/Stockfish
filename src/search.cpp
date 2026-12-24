@@ -37,10 +37,13 @@ void lock(Node& n) {
 }
 void unlock(Node& n) { n.lock.store(false, std::memory_order_release); }
 
-// Lc0's mapping from expected score to centipawns.
-int to_cp(float q) {
-    q = std::clamp(q, -0.9999f, 0.9999f);
-    return std::clamp(int(std::lround(90 * std::tan(1.5637541897f * q))), -12000, 12000);
+// The Astra pair's own scale: 100 is what a pawn adds to its win/loss logit,
+// ln(win / loss) / 2, draws aside. Measured by removing each pawn of 50,000
+// positions: 0.60 with 32 pieces on the board, 1.16 with 16, 1.94 with 4.
+int to_cp(float q, float d, int pieces) {
+    const float win  = std::max((1 + q - d) / 2, 1e-6f), loss = std::max((1 - q - d) / 2, 1e-6f);
+    const float pawn = 2.35f * std::exp(-0.0425f * pieces);
+    return int(std::lround(50 * std::log(win / loss) / pawn));
 }
 
 }  // namespace
@@ -54,10 +57,12 @@ struct Engine::Worker {
     std::vector<Node*> path;     // root .. leaf of the current playout
     std::vector<Move>  moves;    // the moves along path
     std::thread        thread;
+    u64                depthSum = 0;  // of this search's playouts, in plies
+    int                deepest  = 0;
 };
 
-Engine::Engine() {
-    tree.resize(256);
+Engine::Engine(int megabytes) {
+    tree.resize(megabytes);
     set_position(StartFEN, {});
 }
 
@@ -92,12 +97,13 @@ void Engine::new_game() {
     tree.clear();
     tree.values.clear();
     treeFen.clear();
+    pair = astra();
     expectedQ[WHITE] = expectedQ[BLACK] = 2;
 }
 
-bool Engine::set_position(const std::string& fen, const std::vector<std::string>& moves) {
+bool Engine::set_position(const std::string& fen, const std::vector<std::string>& moves, bool chess960) {
     wait();
-    if (game.set(fen, false).has_value())
+    if (game.set(fen, chess960).has_value())
         return false;
     std::vector<Move> line;
     for (const auto& text : moves)
@@ -111,6 +117,12 @@ bool Engine::set_position(const std::string& fen, const std::vector<std::string>
     gameFen  = fen;
     gameLine = line;
     return true;
+}
+
+void Engine::play(Move m) {
+    wait();
+    gameLine.push_back(m);
+    game.do_move(m);
 }
 
 // GUIs that send only a FEN: if the tree holds the game's position, on the
@@ -127,7 +139,7 @@ void Engine::rebase() {
         return from->key() == game.key() && from->rule50_count() == game.rule50_count()
             && from->game_ply() == game.game_ply();
     };
-    from->set(treeFen, false);
+    from->set(treeFen, game.is_chess960());
     for (Move m : treeLine)
         from->do_move(m);
     std::vector<Move> path;  // from the base
@@ -161,7 +173,7 @@ void Engine::rebase() {
         from->do_move(rootLine[i]);
         path.push_back(rootLine[i]);
     }
-    game.set(treeFen, false);
+    game.set(treeFen, game.is_chess960());
     gameFen  = treeFen;
     gameLine = treeLine;
     gameLine.insert(gameLine.end(), path.begin(), path.end());
@@ -269,7 +281,7 @@ void Engine::run() {
         optimum = std::max<TimePoint>(1, std::min(optimum, maximum));
     }
 
-    if (instantMove && !open_ended())
+    if (instantMove && !open_ended() && !silent)
     {
         sync_cout << "bestmove " << UCIEngine::move(instantMove) << sync_endl;
         return;
@@ -285,6 +297,8 @@ void Engine::run() {
 
     tbHits      = 0;
     startVisits = tree.root().n;
+    for (auto& w : workers)
+        w->depthSum = w->deepest = w->leaf.valued = 0;
     bool running = false;
     auto start   = [&] {
         for (auto& w : workers)
@@ -312,6 +326,7 @@ void Engine::run() {
             join();
             const u32 threshold = tree.prune(PruneKeep);
             treeLine            = rootLine;  // pruning makes the root the base
+            cuts += threshold > 0;
             if (!silent)
                 sync_cout << "info string hash full: dropped subtrees below " << threshold
                           << " visits, " << tree.permille() / 10 << "% in use" << sync_endl;
@@ -404,7 +419,7 @@ bool Engine::should_stop(TimePoint elapsed) {
     Node& root = tree.root();
     if (stopWorkers || root.proven != UNPROVEN)
         return true;
-    if (limits.nodes && playouts() >= limits.nodes)
+    if (nodes_done())
         return true;
     if (!optimum)
         return false;
@@ -463,10 +478,10 @@ bool Engine::should_stop(TimePoint elapsed) {
 }
 
 void Engine::work(Worker& w) {
-    w.pos.set(game.fen(), false);
+    w.pos.set(game.fen(), game.is_chess960());
     w.pos.copy_state_infos(game);
     w.leaf.tbCardinality = tbCardinality, w.leaf.rule50 = tbOptions.rule50;
-    w.leaf.reset(w.pos);
+    w.leaf.reset(w.pos, pair.get());
     w.applied.clear();
 
     while (!stopWorkers)
@@ -497,8 +512,9 @@ void Engine::work(Worker& w) {
         if (w.path.back()->proven != UNPROVEN)
             prove_path(w);
         backup(w, x, d);
+        w.depthSum += w.moves.size(), w.deepest = std::max(w.deepest, int(w.moves.size()));
 
-        if ((limits.nodes && playouts() >= limits.nodes) || (!open_ended() && tree.root().proven != UNPROVEN))
+        if (nodes_done() || (!open_ended() && tree.root().proven != UNPROVEN))
             stopWorkers = true;
     }
 }
@@ -848,7 +864,7 @@ void Engine::report() {
     if (b.proven == PROVEN_WIN || b.proven == PROVEN_LOSS)
     {
         auto end = std::make_unique<Position>();
-        end->set(game.fen(), false);
+        end->set(game.fen(), game.is_chess960());
         end->copy_state_infos(game);
         if (ponderMove)
             end->do_move(ponderMove);
@@ -862,13 +878,33 @@ void Engine::report() {
             score << "cp " << (b.proven == PROVEN_WIN ? 20000 - plies : plies - 20000);
     }
     else
-        score << "cp " << to_cp(q);
+        score << "cp " << to_cp(q, dr, game.count<ALL_PIECES>());
 
     // Depth is the principal variation's length: nothing is counted per playout.
     sync_cout << "info depth " << line.size() << " time " << elapsed << " nodes " << root.n
               << " nps " << playouts() * 1000 / elapsed
               << " tbhits " << tbHits << " score " << score.str() << " wdl " << w << " "
               << 1000 - w - l << " " << l << " pv" << pv << sync_endl;
+}
+
+Move Engine::search(u64 visits, Report& report) {
+    wait();
+    Limits l;
+    l.nodes = visits, l.total = true, l.start = now();
+    silent = true, cuts = 0;
+    go(l);
+    wait();
+    silent = false;
+
+    report = {};
+    report.playouts = playouts(), report.cuts = cuts;
+    for (auto& w : workers)
+        report.depthSum += w->depthSum, report.valued += w->leaf.valued, report.deepest = std::max(report.deepest, w->deepest);
+    Node& root  = tree.root();
+    Edge* edges = tree.edges(root);
+    for (int i = 0; root.state == EXPANDED && i < root.numEdges; ++i)
+        report.moves.push_back({edges[i].move, edges[i].child ? tree.node(edges[i].child).n.load() : 0});
+    return best_move(root);
 }
 
 void Engine::bench(int nodes) {

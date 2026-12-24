@@ -22,15 +22,12 @@ struct WDL {
     float q() const { return w - l; }
 };
 
-// The Astra pair: contacts then race, as phase 2's astra/pair.bin.
-struct AstraWeights {
-    astra63::Network contact, race;
-    astra63::Pair    pair() const { return {contact, race}; }
-};
+using AstraWeights = astra63::PairWeights;
 // The pair leaves are valued by: the embedded one, one loaded from a file
 // (UCI AstraPair), or none (<none>: Stockfish's NNUE). False if the file is unusable.
+// A game keeps the pair it began with (Engine::new_game) while another is loaded.
 bool load_astra(const std::string& file);
-const AstraWeights* astra();
+std::shared_ptr<const AstraWeights> astra();
 
 // Material-only dead positions. Two knights can still mate with cooperation.
 inline bool insufficient_material(const Position& pos) {
@@ -50,9 +47,9 @@ class Leaf {
    public:
     explicit Leaf(const Eval::NNUE::Network& network);
 
-    void reset(const Position& pos) {
+    void reset(const Position& pos, const AstraWeights* pair) {
         accumulators->reset();
-        weights = astra();
+        weights = pair;
         depth   = 0;
         set_board(0, pos);
     }
@@ -76,7 +73,7 @@ class Leaf {
     WDL  bestChild{};
     bool childReusable = false;
 
-    u64 qnodes = 0;
+    u64 qnodes = 0, valued = 0;  // quiescence nodes, and the leaves they valued
 
     // Captures into tables of up to tbCardinality men are valued exactly, as the
     // tree's nodes are; without rule50, wins beyond the 50-move rule count as wins.
@@ -86,7 +83,7 @@ class Leaf {
    private:
     Value qsearch(Position& pos, Value alpha, Value beta, int ply, int qply);
     WDL   qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply);
-    WDL   pair_value(const Position& pos);
+    WDL   pair_value();
     void  set_board(int i, const Position& pos);
 
     // The pair's boards and states by depth below the search root; a state

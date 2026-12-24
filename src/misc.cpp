@@ -261,6 +261,9 @@ std::string compiler_info() {
 #if defined(USE_VNNI)
     compiler += " VNNI";
 #endif
+#if defined(USE_AVXVNNI)
+    compiler += " AVXVNNI";
+#endif
 #if defined(USE_AVX512)
     compiler += " AVX512";
 #endif

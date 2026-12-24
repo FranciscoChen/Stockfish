@@ -269,30 +269,30 @@ bool Uci::command(const std::string& line) {
         is >> nodes;
         engine->bench(nodes);
     }
-#ifdef CHESSIL_SELFPLAY
     else if (token == "selfplay")  // training mode: selfplay [sims N] [frc PCT]
-    {                              //   [threads N] [policy FILE] [net FILE] [games N] [seed N] [values MB]
+    {                              //   [threads N] [policy FILE] [net FILE] [games N] [seed N] [men N]
         SelfPlayConfig config;
         for (std::string key; is >> key;)
         {
             if (key == "sims") is >> config.sims;
-            else if (key == "check") is >> config.check;
-            else if (key == "reuse") is >> config.reuse;
             else if (key == "net") is >> config.netFile;
             else if (key == "frc") is >> config.frcPct;
             else if (key == "threads") is >> config.threads;
             else if (key == "policy") is >> config.policyFile;
             else if (key == "games") is >> config.games;
             else if (key == "seed") is >> config.seed;
-            else if (key == "values") is >> config.valuesMB;
-            else if (key == "noise") is >> config.noise;
+            else if (key == "men") is >> config.men;
+            else
+            {
+                sync_cout << "info string ERROR: selfplay has no " << key << sync_endl;
+                return true;
+            }
         }
-        config.hashMB = hashMB;  // the games' trees take the engine's Hash
+        config.hashMB    = hashMB;  // the games' engines share the Hash
+        config.tbOptions = engine->tbOptions;
         engine->set_hash(16);
-        engine->wait();
         selfplay(config);
     }
-#endif
     else if (token == "perft")
     {
         int depth = 1;

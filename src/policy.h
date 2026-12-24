@@ -125,17 +125,12 @@ class PolicyFeatures {
 
 // Fills out[i] with the prior of moves[i]; the priors sum to 1. Positions in
 // the BT4 policy book get BT4's own priors, others the table's.
-#ifdef CHESSIL_SELFPLAY
-// temp (x100) replaces PolicyTemp for the table's priors when positive.
-void policy_priors(const Position& pos, const Move* moves, int n, float* out, int temp = 0);
-
-// Replaces the table with a raw table file (policy_train's table.bin, the
-// same int8 layout). Returns false, changing nothing, if the file is not a
-// whole table. Not safe while a search runs.
-bool load_policy_table(const std::string& path);
-#else
 void policy_priors(const Position& pos, const Move* moves, int n, float* out);
-#endif
+
+// Replaces the embedded table with a raw table file (policy_train's table.bin,
+// the same int8 layout). Returns false, changing nothing, if the file is not a
+// whole table. Searches may be running: they go on with the new one.
+bool load_policy_table(const std::string& path);
 
 // The BT4-it332 policy book (Polyglot, tools/policy-book in chessil.com): raw
 // BT4 priors over all legal moves of opening positions up to ply 16. An empty

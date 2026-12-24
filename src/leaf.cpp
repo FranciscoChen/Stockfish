@@ -18,21 +18,20 @@
 namespace Stockfish {
 
 namespace {
-std::unique_ptr<AstraWeights> Loaded;  // one read from a file
+using PairPtr = std::shared_ptr<const AstraWeights>;
 
-const AstraWeights* embedded() {
-    static const std::unique_ptr<AstraWeights> pair = [] {
-        auto w = std::make_unique<AstraWeights>();
-        astra63::check(astra63::decodePair(AstraPairBytes, sizeof AstraPairBytes, w->contact, w->race),
+const PairPtr& embedded() {
+    static const PairPtr pair = [] {
+        auto w = std::make_shared<AstraWeights>();
+        astra63::check(w->decode(AstraPairBytes, sizeof AstraPairBytes),
                        "invalid embedded Astra pair");
         return w;
     }();
-    return pair.get();
+    return pair;
 }
 
-// UCI changes this only after joining workers. First access may be concurrent.
-const AstraWeights*& selected() {
-    static const AstraWeights* pair = embedded();
+PairPtr& selected() {  // through std::atomic_load / atomic_store only
+    static PairPtr pair = embedded();
     return pair;
 }
 
@@ -49,24 +48,22 @@ bool stalemate(const Position& pos) {
 }  // namespace
 
 bool load_astra(const std::string& file) {
-    if (file == "<none>")
-        return selected() = nullptr, true;
+    PairPtr pair;  // <none>
     if (file.empty() || file == "<embedded>")
-        return selected() = embedded(), true;
-    auto  w = std::make_unique<AstraWeights>();
-    FILE* f = std::fopen(file.c_str(), "rb");
-    const bool ok = f && astra63::readPair(f, w->contact, w->race);
-    if (f)
-        std::fclose(f);
-    if (!ok)
-        return false;
-    Loaded = std::move(w);
-    selected() = Loaded.get();
+        pair = embedded();
+    else if (file != "<none>")
+    {
+        auto w = std::make_shared<AstraWeights>();
+        if (!w->load(file.c_str()))
+            return false;
+        pair = std::move(w);
+    }
+    std::atomic_store(&selected(), pair);
     return true;
 }
 
-const AstraWeights* astra() {
-    return selected();
+PairPtr astra() {
+    return std::atomic_load(&selected());
 }
 
 Leaf::Leaf(const Eval::NNUE::Network& net) :
@@ -89,15 +86,17 @@ void Leaf::set_board(int i, const Position& pos) {
 }
 
 // The pair's win/draw/loss for the side to move at the current depth.
-WDL Leaf::pair_value(const Position&) {
+// The state is computed in one step from the deepest ready one above it, however
+// many moves lie between.
+WDL Leaf::pair_value() {
     const astra63::Pair pair = weights->pair();
-    int j = depth;
+    int                 j    = depth;
     while (j >= 0 && !ready[j])
         --j;
     if (j < 0)
         pair.rebuild(states[0], boards[0]), ready[0] = 1, j = 0;
-    for (int i = j + 1; i <= depth; ++i)
-        pair.advance(states[i], states[i - 1], boards[i - 1], boards[i]), ready[i] = 1;
+    if (j < depth)
+        pair.advance(states[depth], states[j], boards[j], boards[depth]), ready[depth] = 1;
     const auto v = pair.eval(boards[depth], states[depth]).wdl(astra63::Split);
     return {v.win, v.draw, v.loss};
 }
@@ -118,6 +117,7 @@ WDL to_wdl(Value v, const Position& pos) {
 }
 
 WDL Leaf::evaluate(Position& pos, int ply) {
+    ++valued;
     best = Move::none();
     childReusable = true;
     if (weights)
@@ -230,14 +230,14 @@ WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply
         if (inCheck && !MoveList<EVASIONS>(pos).size())
             return {0, 0, 1};
         childReusable = false;
-        return pair_value(pos);
+        return pair_value();
     }
 
     WDL   best{0, 0, 1};
     float bestQ = -2;
     if (!inCheck)
     {
-        best = pair_value(pos), bestQ = best.q();
+        best = pair_value(), bestQ = best.q();
         if (bestQ >= beta)
             return best;
         alpha = std::max(alpha, bestQ);

@@ -2,7 +2,7 @@
 // Four specialists, one incremental state. All inputs are current-board facts.
 #pragma once
 #include "kernel.h"
-#include "records.h"
+#include "placement.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +62,7 @@ struct Facts {
     u16 key[62]; // 30 victims, 30 passers (conservative record bound), two endgame keys
     int n;
     float x[Inputs];
+    Bitboard passed;
     void extract(const Board& b,int mode,int diff,Facts* detailed=nullptr) {
         const int u=b.stm,v=u^1;
         const auto both=[&](int t) {return b.by[u][t]|b.by[v][t];};
@@ -70,6 +71,7 @@ struct Facts {
         const auto wp=b.by[WHITE][PAWN],bp=b.by[BLACK][PAWN];
         auto passedW=wp&~fill((bp>>8)|pawn_attacks_bb<BLACK>(bp),BLACK);
         auto passedB=bp&~fill((wp<<8)|pawn_attacks_bb<WHITE>(wp),WHITE);
+        passed=passedW|passedB;
         auto us=u==WHITE?passedW:passedB,them=u==WHITE?passedB:passedW;
         x[0]=1.f;
         x[1]=.5f*diff;
@@ -154,6 +156,7 @@ struct Facts {
         x[20]=count*.25f;
         if (detailed) {
             detailed->n=count;
+            detailed->passed=passed;
             std::copy_n(x,21,detailed->x);
         }
     }
@@ -182,7 +185,7 @@ struct Hidden {alignas(32) float h[Channels]; float s;};
 template<class T> struct Heads {
     T edge[Keys][Channels];
     float weight[Inputs][Channels],out[2][Channels],anchor[4],bias[2];
-    Output eval(const Facts& f,int link,Hidden& z) const {
+    void affine(const Facts& f,Hidden& z) const {
         const auto& x=f.x;
         auto& h=z.h;
 #if defined(__AVX2__)
@@ -223,6 +226,10 @@ template<class T> struct Heads {
             for (int i=0;i<Inputs;++i)
                 for (int j=0;j<Channels;++j) h[j]+=x[i]*weight[i][j];
         }
+    }
+    Output readout(const Facts& f,int link,Hidden& z) const {
+        const auto& x=f.x;
+        const auto& h=z.h;
         const float s=z.s=anchor[0]*x[1]+anchor[1]*x[18]+anchor[2]*x[19]+anchor[3]*x[21];
         float a=bias[0]+s,d=bias[1]-(link==Split?std::abs(s):0.f);
         for (int j=0;j<Channels;++j) {
@@ -231,6 +238,10 @@ template<class T> struct Heads {
             d+=out[1][j]*v*v;
         }
         return {a,d};
+    }
+    Output eval(const Facts& f,int link,Hidden& z) const {
+        affine(f,z);
+        return readout(f,link,z);
     }
 };
 struct LegacyNetwork {
@@ -300,18 +311,14 @@ inline bool decodePair(const uint8_t* src,size_t size,Network& contact,Network& 
            contact.cfg.mode==Contacts && race.cfg.mode==Race &&
            contact.cfg.link==Split && race.cfg.link==Split;
 }
-inline bool readPair(FILE* file,Network& contact,Network& race) {
-    constexpr size_t capacity=2*sizeof(Network);
-    auto data=std::make_unique<uint8_t[]>(capacity);
-    size_t size=fread(data.get(),1,capacity,file);
-    return getc(file)==EOF && !ferror(file) && decodePair(data.get(),size,contact,race);
-}
 // Combine two independently trained split networks. The pair scans each
 // changed bitboard, each attack map and each attacked victim once.
 struct PairState { State s[2]; };
+using Placement = PlacementWeights<Channels>;
 struct Pair {
     const Network& full;
     const Network& race;
+    const Placement* placement=nullptr;
     void verify() const {
         check(full.cfg.mode==Contacts && race.cfg.mode==Race &&
               full.cfg.link==Split && race.cfg.link==Split,"need split contacts and split race");
@@ -341,6 +348,13 @@ struct Pair {
     static Output combine(Output f,Output r) {
         return {.5f*(f.a+r.a),.5f*(f.second+r.second)};
     }
+    Output finish(const Board& b,int row,Output contact,const Facts& r) const {
+        Hidden h;
+        race.head.affine(r,h);
+        if (placement)
+            placement->add(b,r.passed,r.x,row,contact.a,h.h);
+        return combine(contact,race.head.readout(r,Split,h));
+    }
     Output eval(const Board& b,const PairState& state,Facts& r) const {
         Facts f;
         const auto& s=state.s[0];
@@ -348,13 +362,66 @@ struct Pair {
         auto ctx=context(b);
         f.condition(project(full.core,s,ctx));
         r.condition(project(race.core,state.s[1],ctx));
-        Hidden h1,h2;
-        return combine(full.head.eval(f,Split,h1),race.head.eval(r,Split,h2));
+        Hidden h;
+        return finish(b,ctx.row(),full.head.eval(f,Split,h),r);
     }
     Output eval(const Board& b,const PairState& state) const {
         Facts r;
         return eval(b,state,r);
     }
+    // Independent attack scans for the worker and record scorer's check mode.
+    Output unfused(const Board& b,const PairState& state) const {
+        const auto& s=state.s[1];
+        auto ctx=context(b);
+        Facts r;
+        r.extract(b,Race,(s.material[b.stm]-s.material[1-b.stm])/2);
+        r.condition(project(race.core,s,ctx));
+        return finish(b,ctx.row(),full.eval(b,state.s[0]),r);
+    }
 };
 static_assert(sizeof(Network)==142880 && sizeof(PairState)==1800);
+
+// Decode a complete generation into fresh storage before publishing it.
+// Both embedded bytes and external files use this exact same decoder.
+struct PairWeights {
+    Network contact,race;
+    Placement placement;
+
+    static constexpr size_t HeaderBytes = 8 + sizeof(uint32_t);
+    static constexpr size_t BaseBytes = 2 * sizeof(Network);
+    static constexpr size_t PlacementBytes = HeaderBytes + BaseBytes + sizeof(Placement::columns);
+    static constexpr size_t MaxBytes = PlacementBytes + sizeof(Placement::response);
+    static_assert(PlacementBytes == 286796 && MaxBytes == 286889);
+
+    Pair pair() const {
+        return {contact,race,placement.flags ? &placement : nullptr};
+    }
+    bool decode(const uint8_t* src,size_t size) {
+        if (size == BaseBytes || size == 2 * sizeof(LegacyNetwork)) {
+            placement.flags = 0;
+            return decodePair(src,size,contact,race);
+        }
+        if ((size != PlacementBytes && size != MaxBytes) || std::memcmp(src,"CRPLACE1",8))
+            return false;
+        uint32_t flags;
+        std::memcpy(&flags,src+8,sizeof flags);
+        if (!Placement::validFlags(flags) || bool(flags & Placement::ByCount) != (size == MaxBytes))
+            return false;
+        if (!decodePair(src+HeaderBytes,BaseBytes,contact,race))
+            return false;
+        std::memcpy(placement.columns,src+HeaderBytes+BaseBytes,sizeof placement.columns);
+        if (flags & Placement::ByCount)
+            std::memcpy(placement.response,src+PlacementBytes,sizeof placement.response);
+        placement.flags = flags;
+        return true;
+    }
+    bool load(const char* path) {
+        FILE* file=std::fopen(path,"rb");
+        if (!file) return false;
+        auto data=std::make_unique<uint8_t[]>(MaxBytes+1);
+        const size_t size=std::fread(data.get(),1,MaxBytes+1,file);
+        const bool ok=std::feof(file) && !std::ferror(file);
+        return std::fclose(file)==0 && ok && decode(data.get(),size);
+    }
+};
 } // namespace astra63

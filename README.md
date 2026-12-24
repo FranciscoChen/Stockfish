@@ -22,7 +22,7 @@ A CPU Monte Carlo tree search chess engine.
 ## Build
 
     cd src
-    make -j1 ARCH=x86-64-bmi2      # see the Makefile for other targets
+    make -j1 profile-build         # for this machine; see the Makefile for others
 
 The network is not embedded. Put `nn-f12a5c2e781c.nnue` next to the binary, or
 set `EvalFile` to its path.

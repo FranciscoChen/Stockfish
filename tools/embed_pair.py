@@ -3,13 +3,25 @@ phase 2's astra/pair.bin or a frozen champion) compiled into the engine,
 as the policy table is in policy_weights.h. usage: embed_pair.py PAIR.bin"""
 import hashlib, os, struct, sys
 
-data = open(sys.argv[1], 'rb').read()
+with open(sys.argv[1], 'rb') as src:
+    data = src.read(286889 + 1)
 formats = {248960: (b'CRSTACK1', b'CROSS63a'), 285760: (b'CRSTACK2', b'CROSS63b')}
-if len(data) not in formats:
+offset, size = 0, len(data)
+if data.startswith(b'CRPLACE1'):
+    if len(data) < 12:
+        sys.exit('Incomplete Astra placement header')
+    flags, = struct.unpack_from('<I', data, 8)
+    if flags & ~31 or (flags and not flags & 7) or (flags & 16 and not flags & 8):
+        sys.exit('Invalid Astra placement flags')
+    offset, size = 12, 285760
+    expected = offset + size + 32 * 32 + (31 * 3 if flags & 16 else 0)
+    if len(data) != expected:
+        sys.exit('Invalid Astra placement size')
+if size not in formats:
     sys.exit('Invalid Astra pair size')
-magic, core = formats[len(data)]
+magic, core = formats[size]
 if any(struct.unpack_from('<8sii8s', data, i) != (magic, mode, 0, core)
-       for i, mode in ((0, 2), (len(data)//2, 3))):
+       for i, mode in ((offset, 2), (offset + size//2, 3))):
     sys.exit('Expected a complete Astra pair, split contacts then split race')
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', 'astra', 'pair_weights.h')
 rows = [','.join(str(b) for b in data[i:i + 32]) for i in range(0, len(data), 32)]

@@ -26,12 +26,13 @@ struct Limits {
     u64               nodes     = 0;
     bool              infinite  = false;
     bool              ponder    = false;  // until ponderhit or stop
+    bool              total     = false;  // nodes: the root's visits, a reused tree's included
     std::vector<Move> searchmoves;
 };
 
 class Engine {
    public:
-    Engine();
+    explicit Engine(int megabytes = 256);  // the hash
     ~Engine();
 
     void set_threads(int n);
@@ -41,7 +42,8 @@ class Engine {
     Tablebases::Options tbOptions;
 
     // Returns false on an illegal move or a bad FEN.
-    bool set_position(const std::string& fen, const std::vector<std::string>& moves);
+    bool set_position(const std::string& fen, const std::vector<std::string>& moves, bool chess960 = false);
+    void play(Move m);  // goes on from the position with a legal move
     Position& position() { return game; }
     void      new_game();
 
@@ -52,6 +54,20 @@ class Engine {
     void stop() { stopRequested = true; }
     void ponderhit() { ponderHitAt = now(), ponderHit = true; }
     void wait();                    // joins a finished or stopping search
+
+    // Training mode (selfplay.cpp): searches the position, printing nothing, until
+    // its root has `visits`, and returns the move `go` would answer.
+    struct RootMove {
+        Move move;
+        u32  visits;
+    };
+    struct Report {
+        std::vector<RootMove> moves;
+        u64 playouts = 0, depthSum = 0;  // of this search; depthSum: their lengths in plies
+        u64 valued = 0;                  // leaves the network valued; the others were known
+        int deepest = 0, cuts = 0;       // cuts: times the full hash cost visited subtrees
+    };
+    Move search(u64 visits, Report& report);
 
     // Deterministic node-limited searches over fixed positions; prints a signature.
     void bench(int nodes);
@@ -82,6 +98,8 @@ class Engine {
     bool                                 workersStale = true;  // network or thread count changed
     std::thread                          coordinator;
     Tree                                 tree;
+    std::shared_ptr<const AstraWeights>  pair = astra();  // this game's
+    int                                  cuts = 0;
 
     Position          game;
     // The tree's base is treeFen + treeLine, its root treeFen + rootLine.
@@ -107,6 +125,9 @@ class Engine {
     u32               startVisits = 0;  // root visits when this search began
     // Playouts this search: every playout updates the root, so no counter of its own.
     u64 playouts() { return tree.root().n.load(std::memory_order_relaxed) - startVisits; }
+    bool nodes_done() {
+        return limits.nodes && (limits.total ? tree.root().n.load(std::memory_order_relaxed) : playouts()) >= limits.nodes;
+    }
     bool              silent = false;
 };
 

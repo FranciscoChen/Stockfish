@@ -2,12 +2,10 @@
 #include "policy.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fstream>
-#ifdef CHESSIL_SELFPLAY
-    #include <atomic>
-    #include <mutex>
-#endif
+#include <mutex>
 #include <vector>
 
 #include "params.h"
@@ -103,13 +101,9 @@ bool load_policy_book(const std::string& path) {
     return !book.empty() && std::is_sorted(book.begin(), book.end(), [](auto& a, auto& b) { return a.key < b.key; });
 }
 
-// A book holding every legal move is a policy (the BT4 book) and is used as
-// is; one holding some, like most Polyglot books, is blended with the table
-// so the moves it leaves out keep their table priors.
-#ifdef CHESSIL_SELFPLAY
-// Training mode: the table can be replaced while selfplay threads read it.
-// Two buffers: a load fills the one not in use, then switches. (A reader
-// slower than two loads, minutes apart, would see a mix: harmless.)
+// The table in use, replaceable while games are played (training mode). Two
+// buffers: a load fills the one not in use, then switches. (A reader slower
+// than two loads, minutes apart, would see a mix: harmless.)
 namespace {
 alignas(64) i8          Tables[2][sizeof(PolicyWeights)];
 std::atomic<const i8*>  Current{PolicyWeights};
@@ -128,12 +122,11 @@ bool load_policy_table(const std::string& path) {
     return true;
 }
 
-void policy_priors(const Position& pos, const Move* moves, int n, float* out, int temp) {
-    const i8* Weights = Current.load(std::memory_order_acquire);
-#else
-    #define Weights PolicyWeights
+// A book holding every legal move is a policy (the BT4 book) and is used as
+// is; one holding some, like most Polyglot books, is blended with the table
+// so the moves it leaves out keep their table priors.
 void policy_priors(const Position& pos, const Move* moves, int n, float* out) {
-#endif
+    const i8* const weights = Current.load(std::memory_order_acquire);
     float     fromBook[MAX_MOVES];
     const int held = book_priors(pos, moves, n, fromBook);
     if (held == n)
@@ -142,18 +135,14 @@ void policy_priors(const Position& pos, const Move* moves, int n, float* out) {
         return;
     }
     const PolicyFeatures features(pos);
-#ifdef CHESSIL_SELFPLAY
-    const float          scale = 1.0f / (32 * (temp > 0 ? temp / 100.0f : paramf(PolicyTemp, 100)));
-#else
     const float          scale = 1.0f / (32 * paramf(PolicyTemp, 100));
-#endif
     float                best  = -1e9f;
 
     for (int i = 0; i < n; ++i)
     {
         int sum = 0;
         for (int index : features(moves[i]))
-            sum += Weights[index];
+            sum += weights[index];
         best = std::max(best, out[i] = sum * scale);
     }
 
