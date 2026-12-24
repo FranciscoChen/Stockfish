@@ -31,7 +31,7 @@ const PairPtr& embedded() {
 }
 
 PairPtr& selected() {  // through std::atomic_load / atomic_store only
-    static PairPtr pair = embedded();
+    static PairPtr pair;  // none: experiment, leaves valued by Stockfish's NNUE
     return pair;
 }
 
