@@ -12,6 +12,7 @@
 #include "astra/pair_weights.h"
 #include "movegen.h"
 #include "params.h"
+#include "syzygy/tbprobe.h"
 #include "uci.h"
 
 namespace Stockfish {
@@ -211,6 +212,19 @@ WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply
         return {0, 1, 0};
     if (pos.rule50_count() >= 100)
         return inCheck && !MoveList<EVASIONS>(pos).size() ? WDL{0, 0, 1} : WDL{0, 1, 0};
+    if (qply && tbCardinality >= popcount(pos.pieces()) && !pos.rule50_count()
+        && !pos.can_castle(ANY_CASTLING))
+    {
+        if (inCheck && !MoveList<EVASIONS>(pos).size())
+            return {0, 0, 1};
+        Tablebases::ProbeState state;
+        const int wdl = Tablebases::probe_wdl(pos, &state);
+        if (state != Tablebases::FAIL)
+        {
+            const int v = rule50 ? (wdl > 1) - (wdl < -1) : (wdl > 0) - (wdl < 0);
+            return {float(v > 0), float(!v), float(v < 0)};
+        }
+    }
     if (ply >= MAX_PLY - 2 || qply >= param(QSearchPlies))
     {
         if (inCheck && !MoveList<EVASIONS>(pos).size())

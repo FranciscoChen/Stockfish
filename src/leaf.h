@@ -78,6 +78,11 @@ class Leaf {
 
     u64 qnodes = 0;
 
+    // Captures into tables of up to tbCardinality men are valued exactly, as the
+    // tree's nodes are; without rule50, wins beyond the 50-move rule count as wins.
+    int  tbCardinality = 0;
+    bool rule50        = true;
+
    private:
     Value qsearch(Position& pos, Value alpha, Value beta, int ply, int qply);
     WDL   qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply);

@@ -465,6 +465,7 @@ bool Engine::should_stop(TimePoint elapsed) {
 void Engine::work(Worker& w) {
     w.pos.set(game.fen(), false);
     w.pos.copy_state_infos(game);
+    w.leaf.tbCardinality = tbCardinality, w.leaf.rule50 = tbOptions.rule50;
     w.leaf.reset(w.pos);
     w.applied.clear();
 
