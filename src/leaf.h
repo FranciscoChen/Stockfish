@@ -64,6 +64,10 @@ class Leaf {
         --depth;
     }
 
+    // Available to a policy sharing this game's Pair embeddings. A value
+    // cache hit can leave this ply's accumulators unmaterialized.
+    const astra63::PairState& ensure_pair_state();
+
     // Quiescence value of pos for the side to move; ply is the distance from
     // the search root and bounds the total depth. When a move beats standing
     // pat, bestChild is the resulting value for the next side to move.

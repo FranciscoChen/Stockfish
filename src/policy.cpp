@@ -8,6 +8,9 @@
 #include <mutex>
 #include <vector>
 
+#include "astra/move_policy.h"
+#include "astra/policy_bytes.h"
+#include "leaf.h"
 #include "params.h"
 #include "policy_weights.h"
 #include "polyglot_random.h"
@@ -17,6 +20,22 @@ namespace Stockfish {
 static_assert(sizeof(PolicyWeights) == PolicyFeatures::Size);
 
 namespace {
+
+using MovePolicyPtr = std::shared_ptr<const astra63::MovePolicy>;
+
+const MovePolicyPtr& embedded_policy() {
+    static const MovePolicyPtr policy = [] {
+        auto model = std::make_shared<astra63::MovePolicy>();
+        astra63::check(model->decode(AstraPolicyBytes, sizeof AstraPolicyBytes), "invalid embedded Astra policy");
+        return model;
+    }();
+    return policy;
+}
+
+MovePolicyPtr& selected_policy() {  // through std::atomic_load / atomic_store only
+    static MovePolicyPtr policy = embedded_policy();
+    return policy;
+}
 
 struct BookEntry {
     u64 key;
@@ -122,11 +141,34 @@ bool load_policy_table(const std::string& path) {
     return true;
 }
 
-// A book holding every legal move is a policy (the BT4 book) and is used as
-// is; one holding some, like most Polyglot books, is blended with the table
-// so the moves it leaves out keep their table priors.
-void policy_priors(const Position& pos, const Move* moves, int n, float* out) {
-    const i8* const weights = Current.load(std::memory_order_acquire);
+bool load_astra_policy(const std::string& path) {
+    std::shared_ptr<const astra63::MovePolicy> next;  // <none>: the policy table
+    if (path.empty() || path == "<embedded>")
+        next = embedded_policy();
+    else if (path != "<none>")
+    {
+        auto model = std::make_shared<astra63::MovePolicy>();
+        if (!model->load(path.c_str()))
+            return false;
+        next = std::move(model);
+    }
+    std::atomic_store(&selected_policy(), next);
+    return true;
+}
+
+std::shared_ptr<const astra63::MovePolicy> astra_policy() {
+    return std::atomic_load(&selected_policy());
+}
+
+// A complete book wins outright. Partial books are blended with the policy.
+void policy_priors(const Position& pos, const Move* moves, int n, float* out,
+                   const astra63::MovePolicy* model, Leaf* shared) {
+    if (n <= 1)
+    {
+        if (n == 1)
+            out[0] = 1;
+        return;
+    }
     float     fromBook[MAX_MOVES];
     const int held = book_priors(pos, moves, n, fromBook);
     if (held == n)
@@ -134,16 +176,26 @@ void policy_priors(const Position& pos, const Move* moves, int n, float* out) {
         std::copy(fromBook, fromBook + n, out);
         return;
     }
-    const PolicyFeatures features(pos);
-    const float          scale = 1.0f / (32 * paramf(PolicyTemp, 100));
-    float                best  = -1e9f;
-
-    for (int i = 0; i < n; ++i)
+    float best = -1e9f;
+    if (model)
     {
-        int sum = 0;
-        for (int index : features(moves[i]))
-            sum += weights[index];
-        best = std::max(best, out[i] = sum * scale);
+        model->logits(pos, shared ? &shared->ensure_pair_state() : nullptr, moves, n, out);
+        const float scale = 1.0f / paramf(AstraPolicyTemp, 100);
+        for (int i = 0; i < n; ++i)
+            best = std::max(best, out[i] *= scale);
+    }
+    else
+    {
+        const i8* const weights = Current.load(std::memory_order_acquire);
+        const PolicyFeatures features(pos);
+        const float          scale = 1.0f / (32 * paramf(PolicyTemp, 100));
+        for (int i = 0; i < n; ++i)
+        {
+            int sum = 0;
+            for (int index : features(moves[i]))
+                sum += weights[index];
+            best = std::max(best, out[i] = sum * scale);
+        }
     }
 
     float total = 0;

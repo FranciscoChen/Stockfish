@@ -42,7 +42,7 @@ endif
 CLANG := $(shell $(CXX) --version 2>/dev/null | grep -qi clang && echo yes)
 DEBUG    ?= no
 
-SRCS = main.cpp uci.cpp search.cpp selfplay.cpp tree.cpp leaf.cpp policy.cpp \
+SRCS = main.cpp uci.cpp search.cpp selfplay.cpp tree.cpp leaf.cpp policy.cpp move_policy.cpp \
        attacks.cpp bitboard.cpp evaluate.cpp memory.cpp misc.cpp movegen.cpp position.cpp \
        syzygy/tbprobe.cpp nnue/network.cpp nnue/nnue_accumulator.cpp nnue/nnue_misc.cpp \
        nnue/features/full_threats.cpp nnue/features/k32h3.cpp nnue/features/pp_3wide.cpp

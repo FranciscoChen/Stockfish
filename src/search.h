@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "leaf.h"
 #include "misc.h"
 #include "nnue/network.h"
+#include "policy.h"
 #include "position.h"
 #include "syzygy/tbprobe.h"
 #include "tree.h"
@@ -68,6 +70,12 @@ class Engine {
         int deepest = 0, cuts = 0;       // cuts: times the full hash cost visited subtrees
     };
     Move search(u64 visits, Report& report);
+    // Training mode: AlphaZero's exploration. Each new root's priors become
+    // (1 - share) * prior + share * Dirichlet(alpha). Share 0: none.
+    struct RootNoise {
+        float           share = 0, alpha = 0.3f;
+        std::mt19937_64 rng;
+    } rootNoise;
 
     // Deterministic node-limited searches over fixed positions; prints a signature.
     void bench(int nodes);
@@ -75,6 +83,7 @@ class Engine {
    private:
     struct Worker;
 
+    void select_networks();
     void run();
     void work(Worker& w);
     bool select(Worker& w);
@@ -85,7 +94,14 @@ class Engine {
     void rebase();
     void move_tree_to(usize plies);
     void clear_tree();
+    void noise_priors(float* priors, int count);
+    void noise_root();
     bool open_ended() const { return limits.infinite || limits.ponder; }
+    // The root's result is proven and no mate shorter than its own is left to look for.
+    bool settled() {
+        const Node& r = tree.root();
+        return r.proven != UNPROVEN && !(r.proven == PROVEN_LOSS && r.state == EXPANDED && r.mate > 1 && r.mate < 255);
+    }
     bool should_stop(TimePoint elapsed);
     u32  best_child(Node& node);
     u32  child_of(Node& node, Move m);
@@ -98,7 +114,9 @@ class Engine {
     bool                                 workersStale = true;  // network or thread count changed
     std::thread                          coordinator;
     Tree                                 tree;
-    std::shared_ptr<const AstraWeights>  pair = astra();  // this game's
+    std::shared_ptr<const AstraWeights>  pair;
+    std::shared_ptr<const astra63::MovePolicy> policy;
+    bool                                 policySharesPair = false;
     int                                  cuts = 0;
 
     Position          game;

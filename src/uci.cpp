@@ -83,7 +83,7 @@ class Uci {
         if (load_policy_book(path) && !path.empty())
             sync_cout << "info string loaded policy book " << file << sync_endl;
         else if (!path.empty())
-            sync_cout << "info string policy book " << file << " not found; priors come from the table" << sync_endl;
+            sync_cout << "info string policy book " << file << " not found; using the selected policy" << sync_endl;
     }
     void options();
     void setoption(std::istringstream& is);
@@ -105,6 +105,7 @@ void Uci::options() {
               << "option name Syzygy50MoveRule type check default true\n"
               << "option name Ponder type check default false\n"
               << "option name PolicyBook type string default " << PolicyBookDefault << "\n"
+              << "option name AstraPolicy type string default <embedded>\n"
               << "option name AstraPair type string default <embedded>\n";
     for (const Param& p : params)
         std::cout << "option name " << p.name << " type spin default " << p.value << " min "
@@ -142,6 +143,20 @@ void Uci::setoption(std::istringstream& is) {
     }
     else if (name == "PolicyBook")
         load_book(value);
+    else if (name == "AstraPolicy")
+    {
+        engine->wait();
+        if (!load_astra_policy(value))
+            sync_cout << "info string ERROR: cannot load Astra policy " << value << sync_endl;
+        else
+        {
+            engine->new_game();
+            if (value == "<none>")
+                sync_cout << "info string using policy table" << sync_endl;
+            else
+                sync_cout << "info string loaded Astra policy " << value << sync_endl;
+        }
+    }
     else if (name == "AstraPair")  // <embedded>, a pair.bin, or <none> for Stockfish's NNUE
     {
         engine->wait();
@@ -270,7 +285,7 @@ bool Uci::command(const std::string& line) {
         engine->bench(nodes);
     }
     else if (token == "selfplay")  // training mode: selfplay [sims N] [frc PCT]
-    {                              //   [threads N] [policy FILE] [net FILE] [games N] [seed N] [men N]
+    {                              //   [threads N] [policy FILE | astrapolicy FILE] [net FILE] [games N] [seed N] [men N] [noise PCT] [alpha X100]
         SelfPlayConfig config;
         for (std::string key; is >> key;)
         {
@@ -279,15 +294,31 @@ bool Uci::command(const std::string& line) {
             else if (key == "frc") is >> config.frcPct;
             else if (key == "threads") is >> config.threads;
             else if (key == "policy") is >> config.policyFile;
+            else if (key == "astrapolicy") is >> config.astraPolicyFile;
             else if (key == "games") is >> config.games;
             else if (key == "seed") is >> config.seed;
             else if (key == "men") is >> config.men;
+            else if (key == "noise") is >> config.noise;
+            else if (key == "alpha") is >> config.alpha;
             else
             {
                 sync_cout << "info string ERROR: selfplay has no " << key << sync_endl;
                 return true;
             }
         }
+        if (!config.astraPolicyFile.empty() && !config.policyFile.empty())
+        {
+            sync_cout << "info string ERROR: specify one selfplay policy" << sync_endl;
+            return true;
+        }
+        // A missing model must not silently produce a training stream from another prior.
+        if (!config.astraPolicyFile.empty() && !load_astra_policy(config.astraPolicyFile))
+        {
+            sync_cout << "info string ERROR: cannot load Astra policy " << config.astraPolicyFile << sync_endl;
+            return true;
+        }
+        if (!config.policyFile.empty())
+            load_astra_policy("<none>");
         config.hashMB    = hashMB;  // the games' engines share the Hash
         config.tbOptions = engine->tbOptions;
         engine->set_hash(16);

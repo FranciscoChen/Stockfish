@@ -85,10 +85,9 @@ void Leaf::set_board(int i, const Position& pos) {
     ready[i] = 0;
 }
 
-// The pair's win/draw/loss for the side to move at the current depth.
 // The state is computed in one step from the deepest ready one above it, however
 // many moves lie between.
-WDL Leaf::pair_value() {
+const astra63::PairState& Leaf::ensure_pair_state() {
     const astra63::Pair pair = weights->pair();
     int                 j    = depth;
     while (j >= 0 && !ready[j])
@@ -97,7 +96,11 @@ WDL Leaf::pair_value() {
         pair.rebuild(states[0], boards[0]), ready[0] = 1, j = 0;
     if (j < depth)
         pair.advance(states[depth], states[j], boards[j], boards[depth]), ready[depth] = 1;
-    const auto v = pair.eval(boards[depth], states[depth]).wdl(astra63::Split);
+    return states[depth];
+}
+
+WDL Leaf::pair_value() {
+    const auto v = weights->pair().eval(boards[depth], ensure_pair_state()).wdl(astra63::Split);
     return {v.win, v.draw, v.loss};
 }
 

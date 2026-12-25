@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Move priors: a BT4-distilled additive table. A move's logit is the sum of
-// six int8 lookups (32 units per logit). The engine and the trainer
+// Move priors from the Astra policy or a BT4-distilled additive table.
+// The table sums six int8 lookups (32 units per logit). The engine and the trainer
 // (tools/policy_train.cpp) share PolicyFeatures, so they index identically.
 #ifndef POLICY_H_INCLUDED
 #define POLICY_H_INCLUDED
 
 #include <array>
+#include <memory>
 #include <string>
 
 #include "attacks.h"
@@ -13,7 +14,13 @@
 #include "position.h"
 #include "types.h"
 
+namespace astra63 {
+struct MovePolicy;
+}
+
 namespace Stockfish {
+
+class Leaf;
 
 // The squares each piece can move to from each square, by the side to move,
 // and where that piece's run of slots starts in lookup 0: a move indexes only
@@ -77,7 +84,9 @@ class PolicyFeatures {
         enemy{p.threats_by(PAWN), p.threats_by(KNIGHT), p.threats_by(BISHOP), p.threats_by(ROOK),
               p.threats_by(QUEEN)} {}
 
-    std::array<int, Lookups> operator()(Move m) const {
+    std::array<int, Lookups> operator()(Move m) const { return indices(m, pos.gives_check(m)); }
+
+    std::array<int, Lookups> indices(Move m, bool check) const {
         const bool   castle = m.type_of() == CASTLING;
         const Square to     = castle ? relative_square(us, m.to_sq() > m.from_sq() ? SQ_G1 : SQ_C1)
                                      : m.to_sq();
@@ -95,7 +104,7 @@ class PolicyFeatures {
                 L2 + 64 * src + a,
                 L3 + 24576 * bucket(2) + 64 * dst + b,
                 L4 + 512 * group + 64 * danger + b,
-                L5 + 64 * (2 * (PieceKinds * phase + row) + pos.gives_check(m)) + b};
+                L5 + 64 * (2 * (PieceKinds * phase + row) + check) + b};
     }
 
    private:
@@ -123,9 +132,14 @@ class PolicyFeatures {
     const Bitboard  enemy[5];
 };
 
-// Fills out[i] with the prior of moves[i]; the priors sum to 1. Positions in
-// the BT4 policy book get BT4's own priors, others the table's.
-void policy_priors(const Position& pos, const Move* moves, int n, float* out);
+// A successful load affects new games. <none> restores the policy table.
+bool load_astra_policy(const std::string& path);
+std::shared_ptr<const astra63::MovePolicy> astra_policy();
+
+// Priors over the supplied legal moves, including any book contribution.
+// Supply a leaf only when its accumulators use the policy's piece rows.
+void policy_priors(const Position& pos, const Move* moves, int n, float* out,
+                   const astra63::MovePolicy* model = nullptr, Leaf* shared = nullptr);
 
 // Replaces the embedded table with a raw table file (policy_train's table.bin,
 // the same int8 layout). Returns false, changing nothing, if the file is not a

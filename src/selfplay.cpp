@@ -120,7 +120,7 @@ bool changed(const std::string& file, time_t& time) {
 void selfplay(const SelfPlayConfig& config) {
     std::fwrite("CHSLSP1\n", 1, 8, stdout);
     std::mutex       outMutex, loadMutex;
-    time_t           policyTime = 0, netTime = 0;
+    time_t           policyTime = 0, headTime = 0, netTime = 0;
     std::atomic<u64> games{0};
     auto reload = [&] {  // the policy table and the pair, when their files changed
         std::lock_guard<std::mutex> hold(loadMutex);
@@ -128,6 +128,11 @@ void selfplay(const SelfPlayConfig& config) {
             std::cerr << "info string game " << games
                       << (load_policy_table(config.policyFile) ? ": policy loaded from " : ": policy unreadable: ")
                       << config.policyFile << std::endl;
+        if (changed(config.astraPolicyFile, headTime))
+            std::cerr << "info string game " << games
+                      << (load_astra_policy(config.astraPolicyFile) ? ": Astra policy loaded from "
+                                                                  : ": Astra policy unreadable: ")
+                      << config.astraPolicyFile << std::endl;
         if (changed(config.netFile, netTime))
             std::cerr << "info string game " << games
                       << (load_astra(config.netFile) ? ": network loaded from " : ": network unreadable: ")
@@ -139,6 +144,7 @@ void selfplay(const SelfPlayConfig& config) {
             std::mt19937_64 rng(config.seed * 0x9E3779B97F4A7C15ull + t);
             auto            engine = std::make_unique<Engine>(std::max(1, config.hashMB / config.threads));
             engine->tbOptions      = config.tbOptions;
+            engine->rootNoise      = {config.noise / 100.0f, config.alpha / 100.0f, std::mt19937_64(~config.seed * 0x9E3779B97F4A7C15ull + t)};
             for (u64 g; (g = games++) < config.games || !config.games;)
             {
                 reload();

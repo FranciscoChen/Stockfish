@@ -15,7 +15,10 @@ struct SelfPlayConfig {
     int         frcPct  = 50;  // % of games from a random double Chess960 start (each side its own back rank)
     int         threads = 1;   // games played at once, an engine each
     std::string policyFile;    // reloaded before a game when it changed
+    std::string astraPolicyFile;  // independent neural move priors
     std::string netFile;       // the Astra pair, likewise
+    int         noise  = 0;    // % of the root's priors that is Dirichlet noise (AlphaZero: 25)
+    int         alpha  = 30;   // its concentration, x100 (AlphaZero, chess: 30)
     u64         games  = 0;    // 0: forever
     u64         seed   = 1;
     int         men    = 7;    // the tables end a game at this many pieces; above it they only serve the search

@@ -9,9 +9,9 @@
 #include <iostream>
 #include <sstream>
 
+#include "astra/move_policy.h"
 #include "movegen.h"
 #include "params.h"
-#include "policy.h"
 #include "rootmove.h"
 #include "uci.h"
 
@@ -62,6 +62,7 @@ struct Engine::Worker {
 };
 
 Engine::Engine(int megabytes) {
+    select_networks();
     tree.resize(megabytes);
     set_position(StartFEN, {});
 }
@@ -92,12 +93,19 @@ bool Engine::load_network(const std::string& directory, const std::string& file)
     return evalFile.current && evalFile.current->string() == wanted;
 }
 
+// Pin both models through the game, including concurrent selfplay reloads.
+void Engine::select_networks() {
+    pair             = astra();
+    policy           = astra_policy();
+    policySharesPair = policy && pair && policy->shares(*pair);
+}
+
 void Engine::new_game() {
     wait();
     tree.clear();
     tree.values.clear();
     treeFen.clear();
-    pair = astra();
+    select_networks();
     expectedQ[WHITE] = expectedQ[BLACK] = 2;
 }
 
@@ -199,6 +207,37 @@ void Engine::move_tree_to(usize plies) {
     }
 }
 
+void Engine::noise_priors(float* priors, int count) {
+    std::gamma_distribution<float> gamma(rootNoise.alpha, 1);
+    float noise[MAX_MOVES], sum = 0;
+    for (int i = 0; i < count; ++i)
+        sum += noise[i] = gamma(rootNoise.rng);
+    for (int i = 0; i < count && sum > 0; ++i)
+        priors[i] += rootNoise.share * (noise[i] / sum - priors[i]);
+}
+
+// A root kept from the last search has its edges: the visited ones stay a prefix,
+// the rest are sorted again by prior. A fresh root gets its noise as it expands.
+void Engine::noise_root() {
+    Node& root = tree.root();
+    if (root.state != EXPANDED)
+        return;
+    Edge* edges = tree.edges(root);
+    float priors[MAX_MOVES];
+    int   visited = 0;
+    for (int i = 0; i < root.numEdges; ++i)
+    {
+        priors[i] = edges[i].prior / 65535.0f;
+        visited += edges[i].child.load(std::memory_order_relaxed) != 0;
+    }
+    noise_priors(priors, root.numEdges);
+    for (int i = 0; i < root.numEdges; ++i)
+        edges[i].prior = u16(std::clamp(std::lround(priors[i] * 65535), 1L, 65535L));
+    for (int i = visited + 1; i < root.numEdges; ++i)
+        for (int k = i; k > visited && edges[k].prior > edges[k - 1].prior; --k)
+            std::swap(edges[k].prior, edges[k - 1].prior), std::swap(edges[k].move, edges[k - 1].move);
+}
+
 void Engine::clear_tree() {
     tree.clear();
     treeLine = rootLine;
@@ -216,7 +255,10 @@ void Engine::go(const Limits& l) {
     if (ponderMove)
         game.undo_move(ponderMove);
     move_tree_to(gameLine.size() - bool(ponderMove));
-    coordinator = std::thread(&Engine::run, this);
+    if (silent)
+        run();  // selfplay: its many short searches stay on the caller's thread
+    else
+        coordinator = std::thread(&Engine::run, this);
 }
 
 void Engine::wait() {
@@ -297,10 +339,15 @@ void Engine::run() {
 
     tbHits      = 0;
     startVisits = tree.root().n;
+    if (rootNoise.share > 0)
+        noise_root();
     for (auto& w : workers)
         w->depthSum = w->deepest = w->leaf.valued = 0;
-    bool running = false;
-    auto start   = [&] {
+    const bool here    = silent && workers.size() == 1;  // no thread to start, wait for or wake
+    bool       running = false;
+    auto       start   = [&] {
+        if (here)
+            return work(*workers[0]);
         for (auto& w : workers)
             w->thread = std::thread(&Engine::work, this, std::ref(*w));
         running = true;
@@ -317,13 +364,17 @@ void Engine::run() {
     {
         // Wake every 2 ms, or at the deadline when it is nearer: in time trouble
         // a move has only a few milliseconds.
-        const TimePoint left = maximum && !open_ended() ? maximum - (now() - limits.start) : 2;
-        std::this_thread::sleep_for(std::chrono::microseconds(std::clamp<TimePoint>(left * 1000, 50, 2000)));
-        if (treeFull && running)
+        if (!here)
+        {
+            const TimePoint left = maximum && !open_ended() ? maximum - (now() - limits.start) : 2;
+            std::this_thread::sleep_for(std::chrono::microseconds(std::clamp<TimePoint>(left * 1000, 50, 2000)));
+        }
+        if (treeFull && (running || here))
         {
             // An allocation failed and workers left between playouts: prune the
             // coldest subtrees and go on. Nothing is checked per playout for this.
-            join();
+            if (running)
+                join();
             const u32 threshold = tree.prune(PruneKeep);
             treeLine            = rootLine;  // pruning makes the root the base
             cuts += threshold > 0;
@@ -417,7 +468,7 @@ bool Engine::should_stop(TimePoint elapsed) {
     if (open_ended())
         return false;
     Node& root = tree.root();
-    if (stopWorkers || root.proven != UNPROVEN)
+    if (stopWorkers || settled())
         return true;
     if (nodes_done())
         return true;
@@ -514,7 +565,7 @@ void Engine::work(Worker& w) {
         backup(w, x, d);
         w.depthSum += w.moves.size(), w.deepest = std::max(w.deepest, int(w.moves.size()));
 
-        if (nodes_done() || (!open_ended() && tree.root().proven != UNPROVEN))
+        if (nodes_done() || (!open_ended() && settled()))
             stopWorkers = true;
     }
 }
@@ -530,7 +581,9 @@ bool Engine::select(Worker& w) {
 
     for (;;)
     {
-        if (node->proven != UNPROVEN)
+        // A root with a mate goes on over all its moves, for a shorter one.
+        const bool atRoot = w.path.size() == 1;
+        if (node->proven != UNPROVEN && !(atRoot && node->state == EXPANDED && !settled()))
             return true;
         u8 state = node->state.load(std::memory_order_acquire);
         if ((state == FRESH || state == EVALUATED) && node->state.compare_exchange_strong(state, EXPANDING))
@@ -565,7 +618,7 @@ bool Engine::select(Worker& w) {
             }
             const Node& child  = tree.node(c);
             const u8    proven = child.proven.load(std::memory_order_relaxed);
-            if (proven == PROVEN_WIN)
+            if (proven == PROVEN_WIN && !atRoot)
             {
                 win = end;
                 break;
@@ -629,7 +682,8 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
     Position& pos  = w.pos;
     const int ply  = int(w.moves.size());
 
-    auto prove = [&](Proven result, bool pathDependent) {
+    auto prove = [&](Proven result, bool pathDependent, u8 mate = 0) {
+        leaf.mate          = mate;
         leaf.pathDependent = pathDependent;
         leaf.proven        = result;
         leaf.state         = FRESH;  // re-expandable if tree reuse drops the proof
@@ -670,7 +724,7 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
             ++tbHits;
             // Cursed wins and blessed losses are draws under the 50-move rule.
             const int v = tbOptions.rule50 ? (wdl > 1) - (wdl < -1) : (wdl > 0) - (wdl < 0);
-            return prove(v > 0 ? PROVEN_LOSS : v < 0 ? PROVEN_WIN : PROVEN_DRAW, false);
+            return prove(v > 0 ? PROVEN_LOSS : v < 0 ? PROVEN_WIN : PROVEN_DRAW, false, 255);
         }
     }
 
@@ -706,7 +760,9 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
     }
 
     float priors[MAX_MOVES];
-    policy_priors(pos, list, count, priors);
+    policy_priors(pos, list, count, priors, policy.get(), policySharesPair ? &w.leaf : nullptr);
+    if (!ply && rootNoise.share > 0)
+        noise_priors(priors, count);
     // Edges by prior, after the first visit's best capture: its value is known,
     // so this playout visits it first (children always fill a prefix of the edges).
     // A stable insertion sort: few moves, and no buffer to allocate as std::stable_sort's.
@@ -755,19 +811,20 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
 }
 
 // After the leaf is proven, proves its ancestors where the children allow:
-// one winning reply proves a loss for the mover; all children proven gives the best.
+// one winning reply proves a loss for the mover, all children proven gives the best.
+// The mate is the shortest winning reply's, or the longest defence's.
 void Engine::prove_path(Worker& w) {
     for (int i = int(w.path.size()) - 2; i >= 0; --i)
     {
         Node& p = *w.path[i];
-        if (p.proven != UNPROVEN)
+        if (p.proven != UNPROVEN && i)  // the root may still find a shorter mate
             continue;
         if (p.state != EXPANDED)
             return;
         Edge* edges = tree.edges(p);
-        int   best  = -2;
+        int   best  = -2, mate = 0;
         bool  all = true, pathDependent = false, won = false;
-        for (int k = 0; k < p.numEdges && !won; ++k)
+        for (int k = 0; k < p.numEdges; ++k)
         {
             const u32 c = edges[k].child;
             const u8  r = c ? tree.node(c).proven.load() : u8(UNPROVEN);
@@ -776,15 +833,24 @@ void Engine::prove_path(Worker& w) {
                 all = false;
                 continue;
             }
-            const int v = int(r) - 2;  // for the side to move at p
+            const int v = int(r) - 2, m = tree.node(c).mate;  // for the side to move at p
             if (v == 1)
-                won = true, pathDependent = tree.node(c).pathDependent;
-            else
+            {
+                if (!won || m < mate)
+                    mate = m, pathDependent = tree.node(c).pathDependent;
+                won = true;
+            }
+            else if (!won)
+            {
+                if (v == -1)
+                    mate = std::max(mate, m);
                 best = std::max(best, v), pathDependent |= tree.node(c).pathDependent;
+            }
         }
         if (!won && !all)
             return;
         p.pathDependent = pathDependent;
+        p.mate          = u8(std::min(mate + 1, 255));
         p.proven        = won ? PROVEN_LOSS : Proven(2 - best);
     }
 }
@@ -809,13 +875,14 @@ void Engine::backup(Worker& w, float x, float d) {
     }
 }
 
-// Proven wins first, proven losses last, otherwise most visits, then value.
+// Proven wins first, the shortest mate before others; proven losses last, the
+// longest mate before others; otherwise most visits, then value.
 u32 Engine::best_child(Node& node) {
     u32   best = 0;
     auto  rank = [&](u32 c) {
         const Node& n = tree.node(c);
         const int   p = n.proven == PROVEN_WIN ? 2 : n.proven == PROVEN_LOSS ? 0 : 1;
-        return std::make_tuple(p, n.n.load(), n.q());
+        return std::make_tuple(p, p == 2 ? 255 - n.mate : p == 0 ? int(n.mate) : 0, n.n.load(), n.q());
     };
     Edge* edges = tree.edges(node);
     for (int i = 0; node.state == EXPANDED && i < node.numEdges; ++i)

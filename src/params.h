@@ -18,6 +18,7 @@ struct Param {
     X(CPuctFactor, 4437, 0, 20000)      /* x1000 */ \
     X(FpuReduction, 89, 0, 2000)       /* x1000 */ \
     X(PolicyTemp, 177, 10, 500)         /* x100 */ \
+    X(AstraPolicyTemp, 135, 10, 500)    /* x100, neural move priors */ \
     X(PolicyBookPlies, 16, 0, 1000)     /* deepest game ply looked up */ \
     X(PolicyBookMix, 50, 0, 100)        /* % weight of a partial book */ \
     X(QSearchPlies, 19, 0, 32) \

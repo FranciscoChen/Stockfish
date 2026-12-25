@@ -194,6 +194,7 @@ void Tree::compact(u32 minVisits) {
             to.numEdges = from.numEdges;
             to.state.store(from.state.load());
             to.proven.store(from.proven.load());
+            to.mate.store(from.mate.load());
             to.pathDependent.store(from.pathDependent.load());
             to.qsearchBest = from.qsearchBest;
         }
