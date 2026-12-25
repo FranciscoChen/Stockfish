@@ -106,7 +106,7 @@ void Uci::options() {
               << "option name Ponder type check default false\n"
               << "option name PolicyBook type string default " << PolicyBookDefault << "\n"
               << "option name AstraPolicy type string default <embedded>\n"
-              << "option name AstraPair type string default <embedded>\n";
+              << "option name AstraPair type string default <none>\n";
     for (const Param& p : params)
         std::cout << "option name " << p.name << " type spin default " << p.value << " min "
                   << p.min << " max " << p.max << "\n";
