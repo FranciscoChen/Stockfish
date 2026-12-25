@@ -19,7 +19,32 @@ MovePolicy::Features::Features(const Position& p) :
     minor(p.threats_by(KNIGHT) | p.threats_by(BISHOP)), pawns(p.threats_by(PAWN)),
     major(p.pieces(~us, ROOK, QUEEN)),
     cover(us == WHITE ? pawn_attacks_bb<WHITE>(p.pieces(us, PAWN))
-                      : pawn_attacks_bb<BLACK>(p.pieces(us, PAWN))) {}
+                      : pawn_attacks_bb<BLACK>(p.pieces(us, PAWN))) {
+    Bitboard once[2]{}, two[2]{}, light[2]{}, rook[2]{};
+    for (Color c : {us, ~us})
+    {
+        constexpr Bitboard A = 0x0101010101010101ull, H = A << 7;
+        const Bitboard P = p.pieces(c, PAWN), l = c == WHITE ? (P & ~A) << 7 : (P & ~A) >> 9, r = c == WHITE ? (P & ~H) << 9 : (P & ~H) >> 7;
+        const int k = c != us;
+        once[k] = l | r, two[k] = l & r;
+        for (Bitboard b = p.pieces(c) & ~P; b;)
+        {
+            const Square s = pop_lsb(b);
+            const PieceType x = type_of(p.piece_on(s));
+            const Bitboard a = Attacks::attacks_bb(x, s, p.pieces());
+            two[k] |= once[k] & a, once[k] |= a;
+            if (x == KNIGHT || x == BISHOP) light[k] |= a;
+            if (x == ROOK) rook[k] |= a;
+        }
+    }
+    const auto risky = [&](int k, Color c, Bitboard mine, Bitboard his) {  // men of c that can be taken with profit
+        return p.pieces(c) & ~p.pieces(KING) & ((once[1-k] & ~once[k]) | (two[1-k] & ~two[k] & ~mine) | (his & ~p.pieces(PAWN))
+                 | (light[1-k] & p.pieces(ROOK, QUEEN)) | (rook[1-k] & p.pieces(QUEEN)));
+    };
+    twice = two[1];
+    danger = risky(0, us, cover, pawns), loose = risky(1, ~us, pawns, cover);
+    alone = danger & ~once[0], soft = p.pieces(~us) & ~once[1];
+}
 
 int MovePolicy::Features::exposure(Square sq) const {
     return (pawns & sq) ? 3 : (minor & sq) ? 2 : int(bool(attacked & sq));
@@ -46,6 +71,14 @@ MovePolicy::Action MovePolicy::Features::operator()(Move m) const {
     // Inspect the landing piece's threats with the source and EP victim
     // removed. These are geometric targets. No Position copy or make/unmake.
     Bitboard targets = 0;
+    int gain = 5, trade = 0, saved = 0, made = 0;
+    // Activity: the squares a piece can go to, its pressure on the other king's zone and the pieces it attacks.
+    const auto active = [&](PieceType x, Bitboard reach, Color side) {
+        const Square k = pos.square<KING>(~side);
+        return x == PAWN ? 0 : popcount(reach & ~pos.pieces(side)) + 2 * popcount(reach & (Attacks::attacks_bb(KING, k) | k))
+                               + 2 * popcount(reach & pos.pieces(~side) & ~pos.pieces(PAWN, KING));
+    };
+    const auto grade = [](int n) { return n < 2 ? 0 : n < 5 ? 1 : n < 8 ? 2 : n < 12 ? 3 : 4; };
     if (!castle)
     {
         Bitboard occ = pos.pieces() ^ from;
@@ -55,6 +88,23 @@ MovePolicy::Action MovePolicy::Features::operator()(Move m) const {
                              : land == KING || land == KNIGHT ? Attacks::attacks_bb(land, to)
                              : Attacks::attacks_bb(land, to, occ);
         targets = reach & occ & pos.pieces(~us) & ~pos.pieces(KING);
+        // Problems: what the move takes out of danger (itself, a man it now guards, or by removing the attacker) and what it newly endangers.
+        if (!losing)
+        {
+            Bitboard safe = (danger & from) | (danger & ~from & alone & reach);
+            if (victim && !ep)
+                safe |= danger & ~twice & (victim == PAWN ? Attacks::attacks_bb(PAWN, to, ~us) : Attacks::attacks_bb(PieceType(victim), to, pos.pieces()));
+            const Bitboard above = land == PAWN ? ~pos.pieces(PAWN) : land == KNIGHT || land == BISHOP ? major : land == ROOK ? pos.pieces(QUEEN) : 0;
+            saved = std::min(2, popcount(safe)), made = std::min(2, popcount(targets & ~loose & (soft | above)));
+        }
+        const int before = mover == PAWN ? 0 : active(mover, Attacks::attacks_bb(mover, from, pos.pieces()), us);
+        if (land != PAWN)
+        {
+            const int d = active(land, reach & ~square_bb(from), us) + bool(reach & from) - before;
+            gain = d <= -7 ? 0 : d <= -4 ? 1 : d <= -2 ? 2 : d == -1 ? 3 : d == 0 ? 4 : d == 1 ? 6 : d <= 3 ? 7 : d <= 5 ? 8 : d <= 8 ? 9 : 10;
+        }
+        if (victim)
+            trade = 1 + ((victim - 1) * 5 + (ep ? 0 : victim == PAWN ? 0 : grade(active(PieceType(victim), Attacks::attacks_bb(PieceType(victim), to, pos.pieces()), ~us)))) * 5 + grade(before);
     }
     const int prize = (targets & major) ? ((targets & pos.pieces(QUEEN)) ? 5 : 4)
                     : (targets & pos.pieces(BISHOP, KNIGHT)) ? 3
@@ -71,7 +121,10 @@ MovePolicy::Action MovePolicy::Features::operator()(Move m) const {
         uint16_t(King + (t * 8 + std::max(dx,dy)) * 3 + line),
         uint16_t(SquareTo + t * 64 + relative_square(us,to)),
         uint16_t(SquareFrom + p * 64 + relative_square(us,from)),
-        uint16_t(Special + special)
+        uint16_t(Special + special),
+        uint16_t(Gain + p * 11 + gain),
+        uint16_t(Trade + trade),
+        uint16_t(Problems + ((std::min(3, popcount(danger)) * 3 + saved) * 3 + made) * 2 + losing)
     }};
 }
 
@@ -159,31 +212,60 @@ void MovePolicy::logits(const Position& pos, const PairState* shared,
     }
     Input x;
     inputs(pos, shared, x);
-    float q[Rank];
-    for (int k = 0; k < Rank; ++k)
+    alignas(32) float q[Lanes];
+    for (int k = 0; k < Lanes; ++k)
     {
         const float u = project_policy(x.data(),head.weight[k]) * (head.scale[k]/16129.f) + head.offset[k];
-        q[k] = (u / (1 + std::abs(u))) * head.keyScale[k];
+        q[k] = k < Rank ? (u / (1 + std::abs(u))) * head.keyScale[k] : u;
     }
     const Features features(pos);
     for (int i = 0; i < n; ++i)
     {
         const Action m = features(moves[i]);
-        int sum[Rank]{}, bias = 0;
+        int bias = 0;
+        for (int r : m.index) bias += head.bias[r];
+        float z = head.gain * (m.table / 32.f) + bias / 256.f;
+#if defined(__AVX2__)
+        static_assert(Rank == 8 && Hidden == 32 && Terms == 10);
+        __m128i low = _mm_setzero_si128();
+        __m256i high[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
         for (int r : m.index)
         {
-            bias += head.bias[r];
-            for (int k = 0; k < Rank; ++k) sum[k] += head.key[r][k];
+            const auto* k = reinterpret_cast<const __m128i*>(head.key[r]);
+            low = _mm_add_epi16(low, _mm_cvtepi8_epi16(_mm_loadl_epi64(k)));
+            for (int j : {0, 1})
+                high[j] = _mm256_add_epi16(high[j], _mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(head.key[r] + Rank + 16*j))));
         }
-        float z = head.gain * (m.table / 32.f) + bias / 256.f;
+        const auto real = [](__m128i v) { return _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(v)); };
+        __m256 total = _mm256_mul_ps(real(low), _mm256_load_ps(q));
+        for (int j = 0; j < 4; ++j)
+        {
+            const auto part = j & 1 ? _mm256_extracti128_si256(high[j/2],1) : _mm256_castsi256_si128(high[j/2]);
+            const auto h = _mm256_min_ps(_mm256_set1_ps(1), _mm256_max_ps(_mm256_setzero_ps(),
+                _mm256_add_ps(_mm256_mul_ps(real(part), _mm256_loadu_ps(head.keyScale + Rank + 8*j)), _mm256_load_ps(q + Rank + 8*j))));
+            total = _mm256_add_ps(total, _mm256_mul_ps(_mm256_mul_ps(h, h), _mm256_loadu_ps(head.out + 8*j)));
+        }
+        const __m128 half = _mm_add_ps(_mm256_castps256_ps128(total), _mm256_extractf128_ps(total,1));
+        const __m128 two = _mm_add_ps(half, _mm_movehl_ps(half, half));
+        z += _mm_cvtss_f32(_mm_add_ss(two, _mm_shuffle_ps(two, two, 1)));
+#else
+        int sum[Lanes]{};
+        for (int r : m.index)
+            for (int k = 0; k < Lanes; ++k) sum[k] += head.key[r][k];
         for (int k = 0; k < Rank; ++k) z += sum[k] * q[k];
+        for (int k = Rank; k < Lanes; ++k)
+        {
+            const float h = std::clamp(sum[k] * head.keyScale[k] + q[k], 0.f, 1.f);
+            z += h * h * head.out[k - Rank];
+        }
+#endif
         out[i] = z;
     }
 }
 
 namespace {
 struct FileHeader {
-    char magic[8] = {'A','S','T','R','A','P','R','1'};
+    char magic[8] = {'A','S','T','R','A','P','R','2'};
     uint32_t order = 0x01020304, bytes = sizeof(MovePolicy);
     uint32_t table = 0, payload = 0;
 };
@@ -197,11 +279,22 @@ uint32_t checksum(const void* ptr, size_t n) {
 }
 bool valid(const MovePolicy::Head& h) {
     if (!(h.gain >= 0 && h.gain <= 8)) return false;
-    for (int i=0; i<MovePolicy::Rank; ++i)
+    for (int i=0; i<MovePolicy::Lanes; ++i)
         if (!(std::abs(h.offset[i]) <= 64 && h.scale[i] > 0 && h.scale[i] <= 1
               && h.keyScale[i] > 0 && h.keyScale[i] <= 1)) return false;
+    for (float x : h.out)
+        if (!(std::abs(x) <= 64)) return false;
     return true;
 }
+// A policy of the first kind: rank 4 and no hidden lanes.
+struct OldHead {
+    float gain, scale[4], offset[4], keyScale[4];
+    int8_t weight[4][MovePolicy::Inputs];
+    int8_t key[MovePolicy::Gain][4];
+    int16_t bias[MovePolicy::Gain];
+};
+constexpr size_t OldBytes = sizeof(MovePolicy::encoder) + sizeof(OldHead);
+static_assert(sizeof(FileHeader) + OldBytes == 212916);
 }
 
 bool MovePolicy::save(const char* path) const {
@@ -219,14 +312,40 @@ bool MovePolicy::load(const char* path) {
     FILE* f = std::fopen(path,"rb");
     if (!f) return false;
     std::vector<unsigned char> bytes(sizeof(FileHeader) + sizeof(MovePolicy));
-    const bool ok = std::fread(bytes.data(),bytes.size(),1,f) == 1 && std::getc(f)==EOF && !std::ferror(f);
-    return !std::fclose(f) && ok && decode(bytes.data(),bytes.size());
+    const size_t n = std::fread(bytes.data(),1,bytes.size(),f);
+    const bool ok = std::getc(f)==EOF && !std::ferror(f);
+    return !std::fclose(f) && ok && decode(bytes.data(),n);
 }
 
 bool MovePolicy::decode(const void* data, size_t n) {
     FileHeader hdr, want;
-    if (n != sizeof hdr + sizeof(MovePolicy)) return false;
     auto tmp = std::make_unique<MovePolicy>();
+    if (n == sizeof hdr + OldBytes)
+    {
+        OldHead old;
+        const auto* body = static_cast<const char*>(data) + sizeof hdr;
+        std::memcpy(&hdr,data,sizeof hdr);
+        std::memcpy(static_cast<void*>(tmp->encoder),body,sizeof encoder);
+        std::memcpy(&old,body + sizeof encoder,sizeof old);
+        if (std::memcmp(hdr.magic,"ASTRAPR1",8) || hdr.order != want.order || hdr.bytes != OldBytes
+            || hdr.table != checksum(PolicyWeights,sizeof PolicyWeights) || hdr.payload != checksum(body,OldBytes)) return false;
+        auto& h = tmp->head;
+        std::memset(static_cast<void*>(&h),0,sizeof h);
+        h.gain = old.gain;
+        std::fill_n(h.scale,Lanes,1.f);
+        std::fill_n(h.keyScale,Lanes,1.f);
+        for (int k = 0; k < 4; ++k)
+        {
+            h.scale[k] = old.scale[k], h.offset[k] = old.offset[k], h.keyScale[k] = old.keyScale[k];
+            std::memcpy(h.weight[k],old.weight[k],Inputs);
+            for (int r = 0; r < Gain; ++r) h.key[r][k] = old.key[r][k];
+        }
+        std::memcpy(h.bias,old.bias,sizeof old.bias);
+        if (!valid(h)) return false;
+        *this = *tmp;
+        return true;
+    }
+    if (n != sizeof hdr + sizeof(MovePolicy)) return false;
     std::memcpy(&hdr,data,sizeof hdr);
     std::memcpy(static_cast<void*>(tmp.get()),static_cast<const char*>(data)+sizeof hdr,sizeof *tmp);
     if (std::memcmp(hdr.magic,want.magic,8) || hdr.order != want.order || hdr.bytes != want.bytes

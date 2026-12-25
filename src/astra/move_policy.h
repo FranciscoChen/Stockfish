@@ -11,7 +11,7 @@ namespace astra63 {
 // The compiled policy table is a fixed intercept. This model learns how
 // move preferences change with the board. No value weights or WDL inputs.
 struct MovePolicy {
-    static constexpr int Rank = 4;
+    static constexpr int Rank = 8, Hidden = 32, Lanes = Rank + Hidden;
     static constexpr int Width = 2 * crossed::N;
     static constexpr int Products = 8 * crossed::N;
     static constexpr int Inputs = Products + 31 + 7;
@@ -21,8 +21,11 @@ struct MovePolicy {
     static constexpr int SquareTo = King + 6 * 8 * 3;
     static constexpr int SquareFrom = SquareTo + 6 * 64;
     static constexpr int Special = SquareFrom + 6 * 64;
-    static constexpr int Rows = Special + 8;
-    static constexpr int Terms = 7;
+    static constexpr int Gain = Special + 8;           // squares the moved piece gains or loses, by piece
+    static constexpr int Trade = Gain + 6 * 11;        // the captured piece and its activity against our piece's
+    static constexpr int Problems = Trade + 1 + 5 * 5 * 5;  // our men in danger, those the move saves, new ones of his it threatens
+    static constexpr int Rows = Problems + 4 * 3 * 3 * 2;
+    static constexpr int Terms = 10;
 
     using Input = std::array<int16_t, Inputs>;
     struct Action {
@@ -38,6 +41,7 @@ struct MovePolicy {
         Color us;
         Square king;
         Bitboard attacked, minor, pawns, major, cover;
+        Bitboard twice, alone, danger, loose, soft;  // attacked twice; ours without a guard; ours in danger; his in danger; his without a guard
         int exposure(Square s) const;
     };
     struct Encoder {
@@ -45,9 +49,11 @@ struct MovePolicy {
         int8_t opponent[64][Width];
     } encoder[2];
     struct Head {
-        float gain, scale[Rank], offset[Rank], keyScale[Rank];
-        int8_t weight[Rank][Inputs];
-        int8_t key[Rows][Rank];
+        // Rank lanes multiply the board by the move. In the Hidden lanes board and move add up, and the clipped
+        // square of the sum speaks for the move.
+        float gain, scale[Lanes], offset[Lanes], keyScale[Lanes], out[Hidden];
+        int8_t weight[Lanes][Inputs];
+        int8_t key[Rows][Lanes];
         int16_t bias[Rows];
     } head;
 
@@ -60,7 +66,7 @@ struct MovePolicy {
     bool save(const char* path) const;
 };
 static_assert(sizeof(MovePolicy::Encoder) == 100352);
-static_assert(sizeof(MovePolicy::Head) == 4*(1+3*MovePolicy::Rank) +
-              MovePolicy::Rank*MovePolicy::Inputs + (MovePolicy::Rank+2)*MovePolicy::Rows);
+static_assert(sizeof(MovePolicy::Head) == 4*(1+3*MovePolicy::Lanes+MovePolicy::Hidden) +
+              MovePolicy::Lanes*MovePolicy::Inputs + (MovePolicy::Lanes+2)*MovePolicy::Rows);
 
 } // namespace astra63

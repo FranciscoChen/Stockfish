@@ -1,9 +1,9 @@
 """Writes src/astra/policy_bytes.h: Astra's move policy (a policy.bin) compiled into
 the engine. usage: embed_policy.py POLICY.bin"""
-import hashlib, os, sys
+import hashlib, os, struct, sys
 
 data = open(sys.argv[1], 'rb').read()
-if len(data) != 212916 or not data.startswith(b'ASTRAPR1'):
+if len(data) < 24 or data[:8] != b'ASTRAPR2' or struct.unpack_from('<I', data, 12)[0] != len(data) - 24:
     sys.exit('Expected a policy.bin')
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', 'astra', 'policy_bytes.h')
 md5 = hashlib.md5(data).hexdigest()[:12]

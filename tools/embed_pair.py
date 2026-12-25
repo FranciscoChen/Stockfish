@@ -4,9 +4,13 @@ as the policy table is in policy_weights.h. usage: embed_pair.py PAIR.bin"""
 import hashlib, os, struct, sys
 
 with open(sys.argv[1], 'rb') as src:
-    data = src.read(286889 + 1)
+    data = src.read()
 formats = {248960: (b'CRSTACK1', b'CROSS63a'), 285760: (b'CRSTACK2', b'CROSS63b')}
 offset, size = 0, len(data)
+if size > 285760 and data[285760:285768] == b'EXPERTS4':  # the experts of experts.h, after the pair
+    if size != 285760 + 630792:
+        sys.exit('Invalid Astra experts size')
+    size = 285760
 if data.startswith(b'CRPLACE1'):
     if len(data) < 12:
         sys.exit('Incomplete Astra placement header')

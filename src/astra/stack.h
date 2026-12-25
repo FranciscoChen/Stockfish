@@ -3,7 +3,9 @@
 #pragma once
 #include "kernel.h"
 #include "placement.h"
+#include "experts.h"
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -313,12 +315,13 @@ inline bool decodePair(const uint8_t* src,size_t size,Network& contact,Network& 
 }
 // Combine two independently trained split networks. The pair scans each
 // changed bitboard, each attack map and each attacked victim once.
-struct PairState { State s[2]; };
+struct PairState { State s[2]; Experts::KingSums king; };
 using Placement = PlacementWeights<Channels>;
 struct Pair {
     const Network& full;
     const Network& race;
     const Placement* placement=nullptr;
+    const Experts* experts=nullptr;
     void verify() const {
         check(full.cfg.mode==Contacts && race.cfg.mode==Race &&
               full.cfg.link==Split && race.cfg.link==Split,"need split contacts and split race");
@@ -326,9 +329,11 @@ struct Pair {
     void rebuild(PairState& s,const Board& b) const {
         refresh(full.core,s.s[0],b);
         refresh(race.core,s.s[1],b);
+        if (experts) for (int c:{0,1}) experts->rebuild(s.king[c],b,c);
     }
     void advance(PairState& dst,const PairState& parent,const Board& a,const Board& b) const {
         dst=parent;
+        if (experts) experts->advance(dst.king,a,b);
         for (int c:{0,1}) for (int t=PAWN;t<=KING;++t) {
             Bitboard before=a.by[c][t],after=b.by[c][t];
             if (before!=after) {
@@ -360,6 +365,23 @@ struct Pair {
         const auto& s=state.s[0];
         r.extract(b,Race,(s.material[b.stm]-s.material[1-b.stm])/2,&f);
         auto ctx=context(b);
+        if (experts) {
+            float g[2][4],more[2][Channels];
+            f.condition(project(full.core,s,ctx,g[0]));
+            r.condition(project(race.core,state.s[1],ctx,g[1]));
+            experts->eval(b,state.king,more);
+            Output y[2];
+            for (int e:{0,1}) {
+                Hidden h;
+                const auto& head=e?race.head:full.head;
+                const Facts& facts=e?r:f;
+                head.affine(facts,h);
+                for (int j=0;j<Channels;++j) h.h[j]+=more[e][j];
+                for (int i=0;i<4;++i) for (int j=0;j<Channels;++j) h.h[j]+=.5f*g[e][i]*experts->group[e][i][j];
+                y[e]=head.readout(facts,Split,h);
+            }
+            return combine(y[0],y[1]);
+        }
         f.condition(project(full.core,s,ctx));
         r.condition(project(race.core,state.s[1],ctx));
         Hidden h;
@@ -379,33 +401,45 @@ struct Pair {
         return finish(b,ctx.row(),full.eval(b,state.s[0]),r);
     }
 };
-static_assert(sizeof(Network)==142880 && sizeof(PairState)==1800);
+static_assert(sizeof(Network)==142880 && sizeof(PairState)==1800+sizeof(Experts::KingSums));
 
 // Decode a complete generation into fresh storage before publishing it.
 // Both embedded bytes and external files use this exact same decoder.
 struct PairWeights {
     Network contact,race;
     Placement placement;
+    alignas(64) uint8_t lead[56];  // puts every row of the experts in one cache line
+    Experts experts;  // in use when its magic is set
+    static_assert((56 + offsetof(Experts,row)) % 64 == 0 && (56 + offsetof(Experts,king)) % 64 == 0);
 
     static constexpr size_t HeaderBytes = 8 + sizeof(uint32_t);
     static constexpr size_t BaseBytes = 2 * sizeof(Network);
     static constexpr size_t PlacementBytes = HeaderBytes + BaseBytes + sizeof(Placement::columns);
-    static constexpr size_t MaxBytes = PlacementBytes + sizeof(Placement::response);
-    static_assert(PlacementBytes == 286796 && MaxBytes == 286889);
+    static constexpr size_t CountBytes = PlacementBytes + sizeof(Placement::response);
+    static constexpr size_t MaxBytes = BaseBytes + sizeof(Experts);
+    static_assert(PlacementBytes == 286796 && CountBytes == 286889 && MaxBytes > CountBytes);
 
     Pair pair() const {
-        return {contact,race,placement.flags ? &placement : nullptr};
+        return {contact,race,placement.flags ? &placement : nullptr,experts.magic[0] ? &experts : nullptr};
     }
     bool decode(const uint8_t* src,size_t size) {
+        experts.magic[0]=0;
+        if (size == MaxBytes) {
+            placement.flags = 0;
+            std::memcpy(&experts,src+BaseBytes,sizeof experts);
+            if (experts.valid() && decodePair(src,BaseBytes,contact,race)) return true;
+            experts.magic[0]=0;
+            return false;
+        }
         if (size == BaseBytes || size == 2 * sizeof(LegacyNetwork)) {
             placement.flags = 0;
             return decodePair(src,size,contact,race);
         }
-        if ((size != PlacementBytes && size != MaxBytes) || std::memcmp(src,"CRPLACE1",8))
+        if ((size != PlacementBytes && size != CountBytes) || std::memcmp(src,"CRPLACE1",8))
             return false;
         uint32_t flags;
         std::memcpy(&flags,src+8,sizeof flags);
-        if (!Placement::validFlags(flags) || bool(flags & Placement::ByCount) != (size == MaxBytes))
+        if (!Placement::validFlags(flags) || bool(flags & Placement::ByCount) != (size == CountBytes))
             return false;
         if (!decodePair(src+HeaderBytes,BaseBytes,contact,race))
             return false;
