@@ -7,8 +7,8 @@ with open(sys.argv[1], 'rb') as src:
     data = src.read()
 formats = {248960: (b'CRSTACK1', b'CROSS63a'), 285760: (b'CRSTACK2', b'CROSS63b')}
 offset, size = 0, len(data)
-if size > 285760 and data[285760:285768] == b'EXPERTS4':  # the experts of experts.h, after the pair
-    if size != 285760 + 630792:
+if size > 285760 and data[285760:285768] == b'EXPERTS5':  # the experts of experts.h, after the pair
+    if size != 285760 + 752264:
         sys.exit('Invalid Astra experts size')
     size = 285760
 if data.startswith(b'CRPLACE1'):

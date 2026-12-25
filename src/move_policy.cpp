@@ -43,6 +43,39 @@ MovePolicy::Features::Features(const Position& p) :
     };
     twice = two[1];
     danger = risky(0, us, cover, pawns), loose = risky(1, ~us, pawns, cover);
+    // What matters to a side: men no pawn holds, the other king's zone, the square before a passed pawn. And where pawns can come to attack it.
+    const auto fill = [](Bitboard x, Color c) {
+        if (c == WHITE) { x |= x << 8; x |= x << 16; x |= x << 32; } else { x |= x >> 8; x |= x >> 16; x |= x >> 32; }
+        return x;
+    };
+    Bitboard stops = 0;
+    for (Color c : {us, ~us})
+    {
+        const Bitboard front = fill(p.pieces(~c, PAWN), ~c);
+        chase[c != us] = ~c == WHITE ? pawn_attacks_bb<WHITE>(front) : pawn_attacks_bb<BLACK>(front);
+        const Bitboard passed = p.pieces(c, PAWN) & ~(front | chase[c != us]) & (c == WHITE ? ~0xFFFFFFull : 0xFFFFFFFFFFull);
+        stops |= c == WHITE ? passed << 8 : passed >> 8;
+    }
+    for (int k : {0, 1})
+    {
+        const Color o = k ? us : ~us;
+        goal[k] = (p.pieces(o) & ~(k ? cover : pawns)) | Attacks::attacks_bb(KING, p.square<KING>(o)) | p.square<KING>(o) | stops;
+    }
+    slid = ray[0] = ray[1] = 0;
+    for (Color c : {us, ~us})
+    {
+        const Square k = p.square<KING>(~c);
+        const Bitboard box = Attacks::attacks_bb(KING, k) | k;
+        if (c == us) zone = box;
+        for (Bitboard b = p.pieces(c, BISHOP) | p.pieces(c, ROOK, QUEEN); b;)
+        {
+            const Square s = pop_lsb(b);
+            const PieceType x = type_of(p.piece_on(s));
+            if (c == us) slid |= Attacks::attacks_bb(x, s, p.pieces());
+            for (Bitboard h = Attacks::attacks_bb(x, s, 0) & box; h;)
+                ray[c != us] |= Attacks::between_bb(s, pop_lsb(h)) & ~square_bb(s);
+        }
+    }
     alone = danger & ~once[0], soft = p.pieces(~us) & ~once[1];
 }
 
@@ -71,7 +104,7 @@ MovePolicy::Action MovePolicy::Features::operator()(Move m) const {
     // Inspect the landing piece's threats with the source and EP victim
     // removed. These are geometric targets. No Position copy or make/unmake.
     Bitboard targets = 0;
-    int gain = 5, trade = 0, saved = 0, made = 0;
+    int gain = 5, trade = 0, saved = 0, made = 0, role = 0, bare = 0;
     // Activity: the squares a piece can go to, its pressure on the other king's zone and the pieces it attacks.
     const auto active = [&](PieceType x, Bitboard reach, Color side) {
         const Square k = pos.square<KING>(~side);
@@ -97,6 +130,32 @@ MovePolicy::Action MovePolicy::Features::operator()(Move m) const {
             const Bitboard above = land == PAWN ? ~pos.pieces(PAWN) : land == KNIGHT || land == BISHOP ? major : land == ROOK ? pos.pieces(QUEEN) : 0;
             saved = std::min(2, popcount(safe)), made = std::min(2, popcount(targets & ~loose & (soft | above)));
         }
+        if (slid & from)  // what a slider behind the moving man now sees
+        {
+            const Bitboard after = occ | to;
+            for (Bitboard b = (pos.pieces(us, BISHOP) | pos.pieces(us, ROOK, QUEEN)) & ~square_bb(from); b;)
+            {
+                const Square s = pop_lsb(b);
+                const PieceType x = type_of(pos.piece_on(s));
+                const Bitboard now = Attacks::attacks_bb(x, s, pos.pieces());
+                if (!(now & from)) continue;
+                const Bitboard more = Attacks::attacks_bb(x, s, after) & ~now & ~square_bb(to);
+                bare |= bool(more & zone) + 2 * bool(more & pos.pieces(~us) & (soft | loose | (x == QUEEN ? 0 : pos.pieces(QUEEN)) | (x == BISHOP ? major : 0)));
+            }
+        }
+        // The role of a piece: whether it touches something that matters, and whether no pawn can ever drive it away in the other half.
+        const auto part = [&](int k, Square s, Bitboard hits) {
+            const Bitboard far = (k ? ~us : us) == WHITE ? 0xFFFFFFFF00000000ull : 0xFFFFFFFFull;
+            return 2 * bool(far & ~chase[k] & s) + bool(hits & goal[k] & ~square_bb(s));
+        };
+        if (victim > PAWN)
+        {
+            const Bitboard now = mover == PAWN || mover == KING ? 0 : Attacks::attacks_bb(mover, from, pos.pieces());
+            const bool idle = mover != PAWN && mover != KING && !(now & goal[0] & ~square_bb(to)) && popcount(now & ~pos.pieces(us) & ~attacked) < 3;
+            role = 1 + 128 + (((victim - KNIGHT) * 4 + part(1, to, Attacks::attacks_bb(PieceType(victim), to, pos.pieces()))) * 5 + std::min(int(mover), 5) - 1) * 4 + idle * 2 + losing;
+        }
+        else if (land >= KNIGHT && land <= QUEEN && !promo)
+            role = 1 + (((land - KNIGHT) * 4 + part(0, from, Attacks::attacks_bb(mover, from, pos.pieces()))) * 4 + part(0, to, reach)) * 2 + bool(cover & to);
         const int before = mover == PAWN ? 0 : active(mover, Attacks::attacks_bb(mover, from, pos.pieces()), us);
         if (land != PAWN)
         {
@@ -124,7 +183,9 @@ MovePolicy::Action MovePolicy::Features::operator()(Move m) const {
         uint16_t(Special + special),
         uint16_t(Gain + p * 11 + gain),
         uint16_t(Trade + trade),
-        uint16_t(Problems + ((std::min(3, popcount(danger)) * 3 + saved) * 3 + made) * 2 + losing)
+        uint16_t(Problems + ((std::min(3, popcount(danger)) * 3 + saved) * 3 + made) * 2 + losing),
+        uint16_t(Role + role),
+        uint16_t(Line + ((p * 4 + bool(ray[0] & from) + 2 * bool(ray[0] & to)) * 4 + bool(ray[1] & from) + 2 * bool(ray[1] & to)) * 4 + bare)
     }};
 }
 
@@ -226,7 +287,7 @@ void MovePolicy::logits(const Position& pos, const PairState* shared,
         for (int r : m.index) bias += head.bias[r];
         float z = head.gain * (m.table / 32.f) + bias / 256.f;
 #if defined(__AVX2__)
-        static_assert(Rank == 8 && Hidden == 32 && Terms == 10);
+        static_assert(Rank == 8 && Hidden == 32 && Terms == 12);
         __m128i low = _mm_setzero_si128();
         __m256i high[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
         for (int r : m.index)

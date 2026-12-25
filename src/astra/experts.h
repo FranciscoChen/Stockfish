@@ -21,7 +21,12 @@ struct Experts {
     // moves; the mix of attackers; the colours of squares; whether a passed pawn survives and what it costs him; how many
     // problems he has at once.
     static constexpr int Stand = 576, Lines = Stand + 96, Pawns = Lines + 216, Room = Pawns + 240, Total = Room + 48, Mix = Total + 64,
-                         Colours = Mix + 128, Passers = Colours + 720, Burden = Passers + 720, Choice = Burden + 432, ActRows = Choice + 128,
+                         Colours = Mix + 128, Passers = Colours + 720, Burden = Passers + 720, Choice = Burden + 432,
+                         // A piece's role; lines to the king, with what blocks them for good; passed pawns together; trapped men; entry
+                         // points; pawns with a future and a shut in rook; how real a promotion is; safe checks; idle rooks; dead queens.
+                         Role = Choice + 128, Doors = Role + 144, Clear = Doors + 288, Easy = Clear + 18, Pack = Easy + 200, Trapped = Pack + 602,
+                         Entry = Trapped + 56, Future = Entry + 50, Shut = Future + 54, Promise = Shut + 12, Checked = Promise + 320, Idle = Checked + 72,
+                         Lady = Idle + 10, ActRows = Lady + 72,
                          ActAt = Offsets + Squares + Sliders, KingRows = ActAt + ActRows;
 
     char   magic[8];
@@ -32,7 +37,7 @@ struct Experts {
     int8_t safety[2][3][Safety / 2][Lanes][2];  // 1/64, by expert, side (against their king, ours, both) and pairs of lanes
 
     bool valid() const {
-        if (std::memcmp(magic, "EXPERTS4", 8)) return false;
+        if (std::memcmp(magic, "EXPERTS5", 8)) return false;
         for (auto& e : group) for (auto& g : e) for (float x : g) if (!(std::abs(x) <= 4)) return false;
         return true;
     }
@@ -96,8 +101,9 @@ struct Experts {
         using Bitboard = Stockfish::Bitboard;
         struct Piece { Stockfish::Square at; int type; Bitboard reach; } piece[2][32];
         int      n[2]{};
-        Bitboard by[2][7]{}, all[2]{}, one[2]{}, two[2]{}, paired[2]{};  // by type; covered at least once, twice, by two pawns
+        Bitboard by[2][7]{}, all[2]{}, one[2]{}, two[2]{}, paired[2]{}, men[2]{}, men2[2]{};  // by type; covered at least once, twice, by two pawns; once and twice without the king
         Bitboard zone[2], jumps[2], seen[2][2], open[2][2]; // each king's zone, where knights, rooks and bishops hit it (through all, now)
+        int      at[2]{}, checks[2]{};                     // against each king: the men that hit his zone, the queen's safe checks
         int      hold[2][2][2]{}, near[2][2][2]{};         // attacks of a side on the light and dark squares of a side's half and king's zone
         explicit Sight(const Stockfish::Net::Board& b) {
             using namespace Stockfish; using namespace Stockfish::Attacks;
@@ -114,13 +120,21 @@ struct Experts {
             for (int c : {0, 1}) {
                 const Bitboard P = b.by[c][PAWN], left = c == WHITE ? (P & ~A) << 7 : (P & ~A) >> 9, right = c == WHITE ? (P & ~H) << 9 : (P & ~H) >> 7;
                 by[c][PAWN] = one[c] = left | right; two[c] = paired[c] = left & right;
-                for (int j = KNIGHT; j <= KING; ++j) for (auto m = b.by[c][j]; m && n[c] < 32;) {
+                for (int j = KNIGHT; j <= KING; ++j) for (auto m = (j == KING ? men[c] = one[c], men2[c] = two[c] : 0, b.by[c][j]); m && n[c] < 32;) {
                     const Square s = pop_lsb(m); const Bitboard r = attacks_bb(PieceType(j), s, b.occ);
                     piece[c][n[c]++] = {s, j, r}; by[c][j] |= r; two[c] |= one[c] & r; one[c] |= r;
                 }
                 all[c] = one[c];
                 const auto& t = around[lsb(b.by[c][KING])]; zone[c] = t.zone; jumps[c] = t.jumps; seen[c][0] = t.seen[0]; seen[c][1] = t.seen[1]; open[c][0] = open[c][1] = 0;
                 for (auto m = zone[c]; m;) { const Square z = pop_lsb(m); open[c][0] |= attacks_bb(ROOK, z, b.occ); open[c][1] |= attacks_bb(BISHOP, z, b.occ); }
+            }
+            for (int c : {0, 1}) {
+                const Square q = lsb(b.by[c][KING]); Bitboard safe = 0;
+                for (int i = 0; i < n[c ^ 1]; ++i) {
+                    const auto& x = piece[c ^ 1][i]; if (x.type == KING) continue; at[c] += bool(x.reach & zone[c]);
+                    if (x.type == QUEEN) safe |= x.reach & ~b.all(c ^ 1) & ~all[c] & attacks_bb(QUEEN, q, b.occ ^ x.at);
+                }
+                checks[c] = popcount(safe);
             }
             constexpr Bitboard Dark = 0xAA55AA55AA55AA55ull;
             const auto count = [&](int c, Bitboard r) { for (int k : {0, 1}) {
@@ -129,11 +143,121 @@ struct Experts {
             for (int c : {0, 1}) { count(c, by[c][PAWN]); count(c, paired[c]); for (int i = 0; i < n[c]; ++i) if (piece[c][i].type != KING) count(c, piece[c][i].reach); }
         }
     };
+    static int reach(const Stockfish::Net::Board& b, const Sight& v, int d, int at, Stockfish::Bitboard occ) {  // men of side d that reach a square
+        using namespace Stockfish; int n = bool(v.by[d][PAWN] & Square(at));
+        for (int j = KNIGHT; j <= KING; ++j) if (b.by[d][j]) n += popcount(Attacks::attacks_bb(PieceType(j), Square(at), occ) & b.by[d][j]);
+        return n;
+    }
+    // The rest of what side o can do: roles, passed pawns, trapped men, entry points, promotions, checks, idle rooks and dead queens.
+    template<class F> static void more(const Stockfish::Net::Board& b, const Sight& v, int c, int stage, Stockfish::Bitboard passed, F add) {
+        using namespace Stockfish; using namespace Stockfish::Attacks;
+        constexpr Bitboard A = 0x0101010101010101ull;
+        const auto hits = [](int k, Bitboard z) { return k == WHITE ? pawn_attacks_bb<WHITE>(z) : pawn_attacks_bb<BLACK>(z); };
+        const auto apart = [](int y, int z) { return std::max(std::abs(y % 8 - z % 8), std::abs(y / 8 - z / 8)); };
+        const int o = c ^ 1; const Square q = lsb(b.by[c][KING]), k = lsb(b.by[o][KING]); const auto &t = v.by[c], &u = v.by[o]; const bool turn = b.stm == c;
+        const Bitboard foe = b.all(o), own = b.all(c), P = b.by[c][PAWN], Q = b.by[o][PAWN], zone = v.zone[c], theirs = P & ~fill((c == WHITE ? Q >> 8 : Q << 8) | hits(o, Q), o);
+        const Bitboard minor = t[PAWN] | t[KNIGHT] | t[BISHOP], bad[7] = {0, 0, t[PAWN], t[PAWN], minor, minor | t[ROOK], v.all[c]}, chase = hits(c, fill(P, c));
+        const auto far = [](int d, Bitboard z) -> Bitboard { return z & (d == WHITE ? ~0xFFFFFFull : 0xFFFFFFFFFFull); };
+        const Bitboard stops = (o == WHITE ? far(o, passed) << 8 : far(o, passed) >> 8) | (c == WHITE ? far(c, theirs) << 8 : far(c, theirs) >> 8), goal = (own & ~t[PAWN]) | zone | stops;
+        const Bitboard jump = b.by[c][KNIGHT] | (t[KNIGHT] & ~own & ~u[PAWN]), step = b.by[c][BISHOP] | (t[BISHOP] & ~own & ~u[PAWN]);
+        const Bitboard soon = hits(c, (c == WHITE ? P << 8 : P >> 8) & ~b.occ & ~u[PAWN]), third = c == WHITE ? 0xFFFFFFull : 0xFFFFFFull << 40;
+        Bitboard doors = 0; int top = -1;
+        // Where a knight, rook or bishop hits a goal from. A line back through a piece's own square needs no care: what lies there it would hit now.
+        Bitboard back[3] = {v.jumps[c], v.open[c][0], v.open[c][1]}; bool ready[3]{};
+        const auto from = [&](int j) {
+            Bitboard r = 0;
+            for (int e : {0, 1, 2}) {
+                if (j == QUEEN ? !e : e != (j == KNIGHT ? 0 : j == ROOK ? 1 : 2)) continue;
+                if (!ready[e]) { ready[e] = true; for (auto m = goal & ~zone; m;) back[e] |= attacks_bb(e ? e == 1 ? ROOK : BISHOP : KNIGHT, pop_lsb(m), b.occ); }
+                r |= back[e];
+            }
+            return r;
+        };
+        for (int i = 0; i < v.n[o]; ++i) {
+            const auto& x = v.piece[o][i]; const int j = x.type; if (j == KING) continue; const Square s = x.at; const Bitboard go = x.reach & ~foe & ~bad[j];
+            const bool now = x.reach & goal; const bool then = now || (go & from(j));
+            const int stay = t[PAWN] & s ? 0 : chase & s ? 1 : 2; const bool trade = (attacks_bb(KNIGHT, s) & jump) || (attacks_bb(BISHOP, s, b.occ) & step);
+            add(Role + ((((j - KNIGHT) * 3 + stay) * 2 + bool(u[PAWN] & s)) * 2 + trade) * 3 + (now ? 2 : then));
+            const bool hit = (bad[j] & s) || (v.all[c] & ~v.one[o] & s);
+            if ((hit || (soon & s)) && !(go & (~v.all[c] | v.two[o]))) add(Trapped + ((j - KNIGHT) * 2 + hit) * 2 + turn);
+            if (j >= ROOK) for (auto z = attacks_bb(PieceType(j), s, 0) & third & ~v.all[c] & ~foe; z;) {
+                const Square y = pop_lsb(z); const Bitboard Y = square_bb(y), men = between_bb(s, y) & b.occ & ~Y; if (men && (more_than_one(men) || !(men & foe & ~Q))) continue;
+                const bool takes = own & Y, check = attacks_bb(PieceType(j), y, ((b.occ ^ s) & ~men) | Y) & q; if (!takes && !check && apart(y, q) > 2) continue;
+                doors |= Y; top = std::max(top, check * 4 + takes * 2 + !men);
+            }
+        }
+        add(Entry + (top < 0 ? 48 : ((top / 2 * 2 + (top & 1)) * 3 + std::min(3, popcount(doors)) - 1) * 2) + turn);
+        // Passed pawns: the two furthest and how they stand, the kings around them, whether they can go on.
+        const auto rank = [](int d, int z) { return (z ^ (56 * d)) / 8; };
+        int best[2] = {-1, -1}, his = -1;
+        for (auto m = passed; m;) { const int z = pop_lsb(m); if (best[0] < 0 || rank(o, z) > rank(o, best[0])) best[1] = best[0], best[0] = z; else if (best[1] < 0 || rank(o, z) > rank(o, best[1])) best[1] = z; }
+        for (auto m = theirs; m;) { const int z = pop_lsb(m); if (his < 0 || rank(c, z) > rank(c, his)) his = z; }
+        if (best[0] >= 0) {
+            const auto level = [&](int z) { return std::max(0, rank(o, z) - 3); };
+            const int gap = best[1] < 0 ? 0 : std::abs(best[0] % 8 - best[1] % 8), holds = b.by[c][QUEEN] ? 3 : b.by[c][ROOK] ? 2 : bool(b.by[c][KNIGHT] | b.by[c][BISHOP]);
+            add(Pack + (((level(best[0]) * 5 + (best[1] < 0 ? 4 : level(best[1]))) * 3 + (gap < 2 ? 0 : gap < 3 ? 1 : 2)) * 2 + (popcount(passed) > 2)) * 4 + holds);
+        }
+        if (stage < 2) {
+            const auto near = [](int d) { return d < 2 ? 0 : std::min(3, d - 1); }; int prey = 9; for (auto m = P; m;) prey = std::min(prey, apart(k, pop_lsb(m)));
+            add(Pack + 480 + (stage * 5 + (best[0] < 0 ? 4 : near(apart(k, best[0])))) * 4 + (best[0] < 0 ? 0 : near(apart(q, best[0]))));
+            add(Pack + 520 + (stage * 5 + (his < 0 ? 4 : near(apart(k, his)))) * 5 + (prey > 8 ? 4 : near(prey)));
+        }
+        int goes[2]{}, held[2]{};  // ours, his
+        for (int d : {0, 1}) {
+            const int w = d ? c : o;
+            for (auto m = d ? theirs : passed; m;) {
+                const int s = pop_lsb(m), y = s + (w == WHITE ? 8 : -8); if (b.occ & Square(y)) { held[d] = std::max(held[d], 1); continue; }
+                if (reach(b, v, w, y, b.occ ^ Square(s)) >= reach(b, v, w ^ 1, y, b.occ)) ++goes[d]; else held[d] = 2;
+            }
+        }
+        add(Future + ((std::min(2, goes[0]) * 3 + held[0]) * 3 + std::min(2, goes[1])) * 2 + turn);
+        if (rank(c, q) == 0) {
+            const Bitboard second = 0xFFull << (c ? 48 : 8), R = b.by[c][ROOK] & (0xFFull << (56 * c)); const bool in = R & (q % 8 > 3 ? ~((2ull << q) - 1) : (1ull << q) - 1);
+            const int state = b.by[o][ROOK] & second ? 2 : bool(u[ROOK] & second & ~foe & ~v.all[c]); add(Shut + (state * 2 + in) * 2 + turn);
+        }
+        int count = 0;
+        for (auto m = far(o, passed); m && count < 4; ++count) {  // how real is the promotion?
+            const int z = pop_lsb(m), up = o ? -8 : 8, y = z + up; const Bitboard rest = b.occ ^ Square(z); bool path = true, next = false;
+            for (int w = y; w >= 0 && w < 64 && path; w += up) { const int foes = v.all[c] & Square(w) ? reach(b, v, c, w, b.occ) : 0; path = !(b.occ & Square(w)) && (!foes || reach(b, v, o, w, rest) >= foes); next |= path; }
+            const int state = path ? 0 : b.occ & Square(y) ? foe & Square(y) ? 2 : 3 : next ? 1 : 4;
+            add(Promise + (((rank(o, z) - 3) * 5 + state) * 4 + std::min(3, v.at[o])) * 4 + (v.at[c] > 1) * 2 + (v.checks[o] > 0));
+        }
+        add(Checked + (((std::min(2, rank(c, q)) * 3 + std::min(2, v.checks[c])) * 2 + bool(zone & ~foe & ~square_bb(q) & v.men2[o] & ~v.men[c])) * 2 + turn) * 2 + (stage < 2));
+        int idle = 0; bool leave = false, open = false; const Bitboard first = 0xFFull << (56 * c);  // his rooks at home with nowhere to go
+        for (int i = 0; i < v.n[c]; ++i) {
+            const auto& x = v.piece[c][i]; if (x.type != ROOK || !(first & x.at) || popcount(x.reach & ~own) > 3) continue; ++idle;
+            const Bitboard file = (A << (x.at % 8)) & P;
+            if (!file) open = true;
+            else for (int z = c ? int(msb(file)) : int(lsb(file)), i2 = 0; i2 < 3 && z >= 8 && z < 56; ++i2) {
+                if ((hits(c, square_bb(Square(z))) & Q) || (i2 && (u[PAWN] & Square(z)))) { open = true; break; }
+                const int y = z + (c ? -8 : 8); if (i2 == 2 || (b.occ & Square(y))) break; z = y;
+            }
+            for (auto w = x.reach & own & first & (b.by[c][KNIGHT] | b.by[c][BISHOP] | b.by[c][QUEEN]); w && !leave;) {
+                const Square y = pop_lsb(w); const int j = b.by[c][KNIGHT] & y ? KNIGHT : b.by[c][BISHOP] & y ? BISHOP : QUEEN;
+                leave = (attacks_bb(PieceType(j), y, b.occ) & ~own & ~first & ~u[PAWN] & (~v.all[o] | v.all[c])) && popcount(attacks_bb(ROOK, x.at, b.occ ^ y) & ~own) > 3;
+            }
+        }
+        add(Idle + (!idle ? 0 : idle > 1 ? 4 : open ? 3 : leave ? 2 : 1) * 2 + (v.at[c] > 0));
+        for (int i = 0; i < v.n[o]; ++i) {  // our queen and rooks with few squares left
+            const auto& x = v.piece[o][i]; const int j = x.type; if (j != QUEEN && j != ROOK) continue; const int r = rank(o, x.at); const Bitboard to = x.reach & ~foe; if (popcount(to) > 14 && r < 4) continue;
+            const Bitboard rest = b.occ ^ x.at; Bitboard taken = v.all[c];
+            for (int n = 0; n < v.n[c]; ++n) if (const auto& y = v.piece[c][n]; (y.reach & x.at) && y.type >= BISHOP && y.type <= QUEEN) taken |= attacks_bb(PieceType(y.type), y.at, rest);
+            const int left = popcount(to & ~taken); if (left > 5) continue;
+            Bitboard cover = u[PAWN]; for (int n = 0; n < v.n[o]; ++n) if (n != i) cover |= v.piece[o][n].reach;
+            const int cheap = j == QUEEN ? ROOK : BISHOP; bool hit = t[PAWN] & x.at, next = hits(c, (c == WHITE ? P << 8 : P >> 8) & ~b.occ & ~cover) & x.at;
+            for (int n = 0; n < v.n[c] && !hit; ++n) {
+                const auto& y = v.piece[c][n]; if (y.type > cheap) continue; if (y.reach & x.at) { hit = true; break; }
+                next = next || (y.reach & ~own & ~cover & attacks_bb(PieceType(y.type), x.at, b.occ ^ y.at));
+            }
+            add(Lady + (((j == ROOK) * 2 + (r > 3)) * 3 + (left < 1 ? 0 : left < 3 ? 1 : 2)) * 6 + (hit ? 2 : next) * 2 + !turn);
+        }
+    }
     // What side o can do against side c and his king.
     template<class F> static void act(const Stockfish::Net::Board& b, const Sight& v, int c, int stage, F add) {
         using namespace Stockfish; using namespace Stockfish::Attacks;
         constexpr Bitboard A = 0x0101010101010101ull, H = A << 7, Dark = 0xAA55AA55AA55AA55ull;
         const auto hits = [](int k, Bitboard z) { return k == WHITE ? pawn_attacks_bb<WHITE>(z) : pawn_attacks_bb<BLACK>(z); };
+        const auto ahead = [](int d, Bitboard z) { return d == WHITE ? z << 8 : z >> 8; };
         const int o = c ^ 1; const Square q = lsb(b.by[c][KING]), k = lsb(b.by[o][KING]); const auto &t = v.by[c], &u = v.by[o];
         const Bitboard zone = v.zone[c], foe = b.all(o), own = b.all(c), P = b.by[c][PAWN], Q = b.by[o][PAWN], far = c == WHITE ? 0xFFFFFFFFull : 0xFFFFFFFF00000000ull;
         const Bitboard minor = t[PAWN] | t[KNIGHT] | t[BISHOP], bad[7] = {0, 0, t[PAWN], t[PAWN], minor, minor | t[ROOK], v.all[c]}, chase = hits(c, fill(P, c)), jumps = v.jumps[c];
@@ -142,6 +266,8 @@ struct Experts {
         for (auto m = (attacks_bb(ROOK, k, 0) & (b.by[c][ROOK] | b.by[c][QUEEN])) | (attacks_bb(BISHOP, k, 0) & (b.by[c][BISHOP] | b.by[c][QUEEN])); m;) {
             const Bitboard line = between_bb(pop_lsb(m), k) & b.occ & ~b.by[o][KING]; if (line && !more_than_one(line)) pinned |= line & foe;
         }
+        const Bitboard lever = u[PAWN] | hits(o, ahead(o, Q) & ~b.occ);  // what our pawns attack now or after a step
+        int easy[2] = {4, 4}, clear = 0, shut = 0, ready = 0; Bitboard told = 0;
         int total = 0, kinds = bool(Q & (zone | (o == WHITE ? zone >> 8 | zone >> 16 : zone << 8 | zone << 16)));
         for (int i = 0; i < v.n[o]; ++i) {
             const auto& x = v.piece[o][i]; const int j = x.type; if (j == KING) continue;
@@ -151,7 +277,7 @@ struct Experts {
             else if (go & near) d = 1;
             else if (j != KNIGHT) d = (go | s) & ((j != ROOK ? seen[1] : 0) | (j != BISHOP ? seen[0] : 0)) ? 2 : 3;
             else { const Bitboard safe = jumps & ~t[PAWN]; if (r & safe) d = 2; else for (auto m = go; m;) if (attacks_bb(KNIGHT, pop_lsb(m)) & safe) { d = 2; break; } }
-            const int moves = popcount(go), held = pinned & s ? 2 : bool(r & duty), over = popcount(go & far); if (!held) total += moves; if (d < 2) kinds |= 1 << (j - 1);
+            const int moves = popcount(go), held = pinned & s ? 2 : bool(r & duty), over = popcount(go & far); if (!held) total += moves; if (d < 2) kinds |= 1 << (j - 1), ++ready;
             add((((j - KNIGHT) * 4 + d) * 4 + (moves < 2 ? 0 : moves < 5 ? 1 : moves < 9 ? 2 : 3)) * 9 + held * 3 + (over ? over > 3 ? 2 : 1 : 0));
             const int level = t[PAWN] & s ? 0 : (t[KNIGHT] | t[BISHOP]) & s ? 1 : chase & s ? 2 : 3, away = std::abs(s % 8 - q % 8);
             add(Stand + ((j - KNIGHT) * 4 + level) * 6 + bool(far & s) * 3 + (away < 3 ? 0 : away < 5 ? 1 : 2));
@@ -162,6 +288,17 @@ struct Experts {
                     const Square z = pop_lsb(h); const Bitboard way = between_bb(s, z); if (more_than_one(way & zone)) continue;  // the zone's first square on this line
                     const Bitboard in = way & b.occ & ~square_bb(z); const bool atKing = line & q && (between_bb(s, q) & z);
                     add(Lines + (((kind * 2 + atKing) * 3 + std::min(2, popcount(in & foe & ~Q))) * 3 + std::min(2, popcount(in & Q))) * 3 + std::min(2, popcount(in & own)));
+                    const bool upright = !e && s % 8 == z % 8; const int door = !(own & z) || q == z ? 0 : P & z ? 1 : 2; const bool bolted = door == 1 && !(lever & z);
+                    if (upright && j == ROOK && !(told & s) && !(in & Q)) { told |= s; (fill(ahead(o, square_bb(s)), o) & P ? shut : clear)++; }
+                    int stuck = 0;
+                    for (auto w = in; w;) {
+                        const Bitboard Y = square_bb(pop_lsb(w)); bool goes;
+                        if (Q & Y) { const Bitboard step = ahead(o, Y); goes = (hits(o, Y) & own) || (!upright && !(b.occ & step) && (!(t[PAWN] & step) || (u[PAWN] & step))); }
+                        else if (foe & Y) goes = !(b.by[o][KING] & Y); else if (P & Y) goes = lever & Y; else goes = (lever | u[KNIGHT] | u[BISHOP]) & Y;
+                        stuck += !goes;
+                    }
+                    const int men = popcount(in); if (j != QUEEN) easy[e] = std::min(easy[e], std::min(3, men + stuck + bolted));
+                    add(Doors + ((kind * 4 + std::min(3, men)) * 3 + std::min(2, stuck)) * 2 + atKing + 96 * door);
                 }
             }
         }
@@ -193,12 +330,15 @@ struct Experts {
             add(Colours + (((bool(b.by[c][BISHOP] & shade) * 2 + bool(b.by[o][BISHOP] & shade)) * 2 + bool(shade & q)) * 3 + (pawns < 2 ? 0 : pawns < 4 ? 1 : 2)) * 30
                 + (d < -8 ? 0 : d < -3 ? 1 : d < 1 ? 2 : d < 5 ? 3 : d < 10 ? 4 : 5) * 5 + (z < -3 ? 0 : z < 0 ? 1 : z < 2 ? 2 : z < 5 ? 3 : 4));
         }
+        add(Clear + (std::min(2, clear) * 3 + std::min(2, shut)) * 2 + bool(b.by[o][QUEEN]));
+        add(Easy + ((easy[0] * 5 + easy[1]) * 4 + (ready < 2 ? 0 : std::min(3, ready - 1))) * 2 + bool(b.by[o][QUEEN]));
+        more(b, v, c, stage, passed, add);
         add(Total + std::min(63, total)); add(Mix + kinds * 4 + std::min(3, popcount((zone | (c == WHITE ? zone << 8 : zone >> 8)) & own & ~b.by[c][KING] & ~P)));
     }
     // Everything the experts add to the hidden layers of contacts and race.
     // Rows to add, fetched while the next facts are worked out and then summed in registers.
     struct Rowlist {
-        const int8_t* row[128]; int n = 0;
+        const int8_t* row[256]; int n = 0;
         void add(const int8_t* p) {
             __builtin_prefetch(p);
             row[n++] = p;
