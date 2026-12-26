@@ -14,6 +14,11 @@
 #include "params.h"
 #include "syzygy/tbprobe.h"
 #include "uci.h"
+#include "wdl_head.h"
+
+// The file's bytes as they are, found through -I of the source folder.
+__asm__(".section .rodata\n.balign 64\n.globl chessil_wdl_head\nchessil_wdl_head:\n.incbin \"wdl_head.bin\"\n.previous\n");
+extern "C" const Stockfish::WdlHead chessil_wdl_head;
 
 namespace Stockfish {
 
@@ -88,7 +93,9 @@ void Leaf::set_board(int i, const Position& pos) {
 // The pair's win/draw/loss for the side to move at the current depth.
 // The state is computed in one step from the deepest ready one above it, however
 // many moves lie between.
-WDL Leaf::pair_value() {
+WDL Leaf::leaf_value(const Position& pos) {
+    if (!weights)
+        return net_value(pos);
     const astra63::Pair pair = weights->pair();
     int                 j    = depth;
     while (j >= 0 && !ready[j])
@@ -116,93 +123,35 @@ WDL to_wdl(Value v, const Position& pos) {
     return {(1 - d + q) / 2, d, (1 - d - q) / 2};
 }
 
+// Stockfish's network through its win/draw/loss outputs. Q keeps the tail of to_wdl above.
+WDL Leaf::net_value(const Position& pos) {
+    if (pos.checkers())
+        return {0, 1, 0};  // it never learned positions in check
+    Eval::NNUE::Network::Last last;
+    const Value v = network.evaluate(pos, *accumulators, *caches, last);
+    float       z[2];
+    chessil_wdl_head.logits(last, v, pos.rule50_count(), z);
+    const float m = std::max({z[0], z[1], 0.f}), a = std::exp(z[0] - m), b = std::exp(z[1] - m), c = std::exp(-m), t = a + b + c;
+    const float tail = paramf(TailWeight, 1000);
+    const float q    = (1 - tail) * (a - b) / t + tail * std::tanh(UCIEngine::to_cp(v, pos) / (100 * paramf(TailScale, 100)));
+    const float d    = std::min(c / t, 1 - std::abs(q));
+    return {(1 - d + q) / 2, d, (1 - d - q) / 2};
+}
+
 WDL Leaf::evaluate(Position& pos, int ply) {
     ++valued;
     best = Move::none();
     childReusable = true;
-    if (weights)
-    {
-        const WDL v = qsearch_pair(pos, -2, 2, ply, 0);
-        if (best)
-            bestChild = {v.l, v.d, v.w};
-        return v;
-    }
-    const Value v   = qsearch(pos, -VALUE_INFINITE, VALUE_INFINITE, ply, 0);
+    const WDL v = qsearch(pos, -2, 2, ply, 0);
     if (best)
-    {
-        do_move(pos, best);
-        bestChild = to_wdl(-v, pos);
-        undo_move(pos, best);
-    }
-    return to_wdl(v, pos);
+        bestChild = {v.l, v.d, v.w};
+    return v;
 }
 
-Value Leaf::qsearch(Position& pos, Value alpha, Value beta, int ply, int qply) {
-    ++qnodes;
-    const bool inCheck = pos.checkers();
-
-    if (ply >= MAX_PLY - 2 || qply >= param(QSearchPlies))
-    {
-        childReusable = false;
-        return inCheck ? VALUE_DRAW : Eval::evaluate(network, pos, *accumulators, *caches);
-    }
-
-    Value best = -VALUE_INFINITE;
-    if (!inCheck)
-    {
-        best = Eval::evaluate(network, pos, *accumulators, *caches);
-        if (best >= beta)
-            return best;
-        alpha = std::max(alpha, best);
-    }
-
-    ExtMove moves[MAX_MOVES];
-    ExtMove* end = moves;
-    {
-        Move list[MAX_MOVES];
-        Move* last = inCheck ? generate<EVASIONS>(pos, list) : generate<CAPTURES>(pos, list);
-        for (Move* m = list; m != last; ++m)
-        {
-            // Most valuable victim first, then least valuable attacker.
-            const Piece victim = pos.piece_on(m->to_sq());
-            *end         = *m;
-            end++->value = 8 * PieceValue[victim] - type_of(pos.moved_piece(*m))
-                         + (m->type_of() == PROMOTION ? QueenValue : 0);
-        }
-    }
-    std::sort(moves, end, [](const ExtMove& a, const ExtMove& b) { return a.value > b.value; });
-
-    for (ExtMove* m = moves; m != end; ++m)
-    {
-        if (!inCheck && !pos.see_ge(*m))
-            continue;
-
-        do_move(pos, *m);
-        const Value v = -qsearch(pos, -beta, -alpha, ply + 1, qply + 1);
-        undo_move(pos, *m);
-
-        if (v > best)
-        {
-            best = v;
-            if (!qply && v > alpha)
-                this->best = *m;
-            if (v > alpha)
-            {
-                alpha = v;
-                if (v >= beta)
-                    break;
-            }
-        }
-    }
-
-    // In check with no legal evasion: mated.
-    return inCheck && end == moves ? mated_in(ply) : best;
-}
-
-// The same search over the pair's values (Q = win - loss decides), keeping the
+// Quiescence over win/draw/loss values (Q = win - loss decides), keeping the
 // chosen line's draw probability. At its depth limit it values checks too:
 // the pair has a fact for them.
-WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply) {
+WDL Leaf::qsearch(Position& pos, float alpha, float beta, int ply, int qply) {
     ++qnodes;
     const bool inCheck = pos.checkers();
 
@@ -230,14 +179,14 @@ WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply
         if (inCheck && !MoveList<EVASIONS>(pos).size())
             return {0, 0, 1};
         childReusable = false;
-        return pair_value();
+        return leaf_value(pos);
     }
 
     WDL   best{0, 0, 1};
     float bestQ = -2;
     if (!inCheck)
     {
-        best = pair_value(), bestQ = best.q();
+        best = leaf_value(pos), bestQ = best.q();
         if (bestQ >= beta)
             return best;
         alpha = std::max(alpha, bestQ);
@@ -264,7 +213,7 @@ WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply
             continue;
 
         do_move(pos, *m);
-        const WDL c = qsearch_pair(pos, -beta, -alpha, ply + 1, qply + 1);
+        const WDL c = qsearch(pos, -beta, -alpha, ply + 1, qply + 1);
         undo_move(pos, *m);
         const WDL   v{c.l, c.d, c.w};
         const float q = v.q();

@@ -159,6 +159,18 @@ Value Network::evaluate(const Position&    pos,
 }
 
 
+Value Network::evaluate(const Position&    pos,
+                        AccumulatorStack&  accumulatorStack,
+                        AccumulatorCaches& cache,
+                        Last&              last) const {
+    alignas(CacheLineSize) TransformedFeatureType transformedFeatures[FeatureTransformer::BufferSize];
+    NNZInfo<L1> nnzInfo;
+    last.stack = layer_stack(pos);
+    featureTransformer.transform(pos, accumulatorStack, cache, transformedFeatures, nnzInfo);
+    return static_cast<Value>(network[last.stack].propagate(transformedFeatures, nnzInfo, last.x));
+}
+
+
 void Network::verify(const std::function<void(std::string_view)>& f,
                      const EvalFile&                              evalFile,
                      fs::path                                     evalfilePath) const {

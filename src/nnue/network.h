@@ -68,6 +68,13 @@ class Network {
                    AccumulatorStack&  accumulatorStack,
                    AccumulatorCaches& cache) const;
 
+    // The win/draw/loss outputs read this instead of the single value: the last hidden layer, and which of the layer
+    // stacks filled it. Returns the value as evaluate() does.
+    struct Last {
+        alignas(32) u8 x[NetworkArchitecture::LastDimensions];
+        int stack;
+    };
+    Value evaluate(const Position&, AccumulatorStack&, AccumulatorCaches&, Last&) const;
 
     void verify(const std::function<void(std::string_view)>& f,
                 const EvalFile&                              evalFile,
