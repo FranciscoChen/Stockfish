@@ -7,7 +7,7 @@
 #include "../policy.h"
 
 #ifndef HIDDEN
-#define HIDDEN 64
+#define HIDDEN 128
 #endif
 namespace astra63 {
 

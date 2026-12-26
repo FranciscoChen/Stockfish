@@ -11,7 +11,7 @@
 #include <cstring>
 
 #ifndef SAFETY_LANES
-#define SAFETY_LANES 64
+#define SAFETY_LANES 256
 #endif
 
 namespace astra63 {
@@ -373,9 +373,9 @@ struct Experts {
             _mm256_store_si256(reinterpret_cast<__m256i*>(u[1] + i), _mm256_mullo_epi16(y, y));
             _mm256_store_si256(reinterpret_cast<__m256i*>(u[2] + i), _mm256_mullo_epi16(x, y));
         }
-        uint8_t at[3 * Safety / 2]; int live = 0; for (int i = 0; i < 3 * Safety / 2; i += 8) {
+        uint16_t at[3 * Safety / 2]; int live = 0; for (int i = 0; i < 3 * Safety / 2; i += 8) {
             unsigned m = ~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_load_si256(reinterpret_cast<const __m256i*>(&u[0][0] + 2 * i)), _mm256_setzero_si256()))) & 255u;
-            for (; m; m &= m - 1) at[live++] = uint8_t(i + __builtin_ctz(m));
+            for (; m; m &= m - 1) at[live++] = uint16_t(i + __builtin_ctz(m));
         }
 #else
         for (int i = 0; i < Safety; ++i) { const int x = std::clamp<int>(u[0][i], 0, 127), y = std::clamp<int>(u[1][i], 0, 127); u[0][i] = int16_t(x * x); u[1][i] = int16_t(y * y); u[2][i] = int16_t(x * y); }
