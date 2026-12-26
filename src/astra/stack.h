@@ -65,7 +65,7 @@ struct Facts {
     int n;
     float x[Inputs];
     Bitboard passed;
-    void extract(const Board& b,int mode,int diff,Facts* detailed=nullptr) {
+    void extract(const Board& b,int mode,int diff,Facts* detailed=nullptr,const Experts::Sight* sight=nullptr) {
         const int u=b.stm,v=u^1;
         const auto both=[&](int t) {return b.by[u][t]|b.by[v][t];};
         const auto pawns=both(PAWN), bishops=both(BISHOP);
@@ -93,7 +93,7 @@ struct Facts {
         if (mode==Structure) { std::fill(x+14,x+21,0.f); return; }
         Bitboard att[2][7],all[2];
         for (int c:{0,1}) {
-            b.attacks(c,att[c]);
+            if (sight) std::copy_n(sight->by[c],7,att[c]); else b.attacks(c,att[c]);
             const auto& a=att[c];
             all[c]=a[1]|a[2]|a[3]|a[4]|a[5]|a[6];
         }
@@ -182,7 +182,7 @@ struct Output {
         return {w/z,d/z,l/z};
     }
 };
-constexpr float EdgeScale=1.f/256;
+constexpr float EdgeScale=1.f/128;
 struct Hidden {alignas(32) float h[Channels]; float s;};
 template<class T> struct Heads {
     T edge[Keys][Channels];
@@ -363,13 +363,15 @@ struct Pair {
     Output eval(const Board& b,const PairState& state,Facts& r) const {
         Facts f;
         const auto& s=state.s[0];
-        r.extract(b,Race,(s.material[b.stm]-s.material[1-b.stm])/2,&f);
+        const int diff=(s.material[b.stm]-s.material[1-b.stm])/2;
         auto ctx=context(b);
         if (experts) {
+            const Experts::Sight sight(b);  // every attack once, for the facts and the experts
+            r.extract(b,Race,diff,&f,&sight);
             float g[2][4],more[2][Channels];
             f.condition(project(full.core,s,ctx,g[0]));
             r.condition(project(race.core,state.s[1],ctx,g[1]));
-            experts->eval(b,state.king,more);
+            experts->eval(b,state.king,more,sight);
             Output y[2];
             for (int e:{0,1}) {
                 Hidden h;
@@ -382,6 +384,7 @@ struct Pair {
             }
             return combine(y[0],y[1]);
         }
+        r.extract(b,Race,diff,&f);
         f.condition(project(full.core,s,ctx));
         r.condition(project(race.core,state.s[1],ctx));
         Hidden h;

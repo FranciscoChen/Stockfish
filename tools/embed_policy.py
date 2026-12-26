@@ -3,7 +3,7 @@ the engine. usage: embed_policy.py POLICY.bin"""
 import hashlib, os, struct, sys
 
 data = open(sys.argv[1], 'rb').read()
-if len(data) < 24 or data[:8] != b'ASTRAPR2' or struct.unpack_from('<I', data, 12)[0] != len(data) - 24:
+if len(data) < 24 or data[:8] != b'ASTRAPR3' or struct.unpack_from('<I', data, 12)[0] != len(data) - 24:
     sys.exit('Expected a policy.bin')
 out = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'src', 'astra', 'policy_bytes.h')
 md5 = hashlib.md5(data).hexdigest()[:12]

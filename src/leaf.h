@@ -6,6 +6,7 @@
 
 #include <memory>
 #include <string>
+#include <algorithm>
 #include <vector>
 
 #include "nnue/network.h"
@@ -48,6 +49,7 @@ class Leaf {
     explicit Leaf(const Eval::NNUE::Network& network);
 
     void reset(const Position& pos, const AstraWeights* pair) {
+        if (pair != weights) std::fill(seen.begin(), seen.end(), Seen{});
         accumulators->reset();
         weights = pair;
         depth   = 0;
@@ -95,6 +97,10 @@ class Leaf {
     std::vector<Net::Board>          boards;
     std::vector<astra63::PairState>  states;
     std::vector<char>                ready;
+    struct Seen { u64 key = 0; WDL value; };
+    static constexpr usize Seens = 16384;
+    std::vector<Seen>                seen;
+    u64                              seenKey = 0;
     int                              depth   = 0;
     const AstraWeights*              weights = nullptr;
 

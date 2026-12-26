@@ -6,33 +6,32 @@
 #include "stack.h"
 #include "../policy.h"
 
+#ifndef HIDDEN
+#define HIDDEN 64
+#endif
 namespace astra63 {
 
 // The compiled policy table is a fixed intercept. This model learns how
 // move preferences change with the board. No value weights or WDL inputs.
 struct MovePolicy {
-    static constexpr int Rank = 8, Hidden = 32, Lanes = Rank + Hidden;
+    static constexpr int Rank = 8, Hidden = HIDDEN, Lanes = Rank + Hidden;
     static constexpr int Width = 2 * crossed::N;
     static constexpr int Products = 8 * crossed::N;
     static constexpr int Inputs = Products + 31 + 7;
-    static constexpr int Escape = 6 * 6 * 2 * 2;
-    static constexpr int Threat = Escape + 6 * 4 * 4 * 2;
-    static constexpr int King = Threat + 6 * 6 * 2 * 2;
-    static constexpr int SquareTo = King + 6 * 8 * 3;
-    static constexpr int SquareFrom = SquareTo + 6 * 64;
-    static constexpr int Special = SquareFrom + 6 * 64;
-    static constexpr int Gain = Special + 8;           // squares the moved piece gains or loses, by piece
-    static constexpr int Trade = Gain + 6 * 11;        // the captured piece and its activity against our piece's
-    static constexpr int Problems = Trade + 1 + 5 * 5 * 5;  // our men in danger, those the move saves, new ones of his it threatens
-    static constexpr int Role = Problems + 4 * 3 * 3 * 2;  // what a piece does here and there, and in a trade what both did
-    static constexpr int Line = Role + 2 + 4 * 4 * 4 * 2 + 4 * 4 * 5 * 2 * 2;  // lines to either king it leaves or enters, and what it uncovers
-    static constexpr int Rows = Line + 6 * 4 * 4 * 4;
-    static constexpr int Terms = 12;
+    // What a move is, by row: the piece, what it takes, check and whether it loses material; where to and from; castling,
+    // en passant and promotion; our men in danger, those the move saves, new ones of his it threatens; the attacks on other
+    // men it gains and loses; the cheapest men of both sides behind the square it goes to and the one it leaves.
+    static constexpr int SquareTo = 6 * 6 * 2 * 2, SquareFrom = SquareTo + 6 * 64, Special = SquareFrom + 6 * 64,
+                         Problems = Special + 8, Gained = Problems + 4 * 3 * 3 * 2, Lost = Gained + 6 * 6 * 2 * 32,
+                         BehindTo = Lost + 6 * 6 * 2 * 32, BehindFrom = BehindTo + 6 * 7 * 7, Rows = BehindFrom + 6 * 7 * 7;
+    static constexpr int Most = 24;  // rows a move: 5, what a queen can gain and lose, 2
+    static constexpr int Quads = (Inputs + 3) / 4;
 
-    using Input = std::array<int16_t, Inputs>;
+    struct alignas(32) Input : std::array<uint8_t, 4 * Quads> {};  // 126 = one
     struct Action {
         int16_t table;                     // 32 units per nat
-        uint16_t index[Terms];
+        int16_t n;
+        uint16_t index[Most];
     };
     struct Features {
         explicit Features(const Position& p);
@@ -41,12 +40,14 @@ struct MovePolicy {
         const Position& pos;
         PolicyFeatures table;
         Color us;
-        Square king;
-        Bitboard attacked, minor, pawns, major, cover;
+        Bitboard attacked, pawns, major, cover, before;
         Bitboard twice, alone, danger, loose, soft;  // attacked twice; ours without a guard; ours in danger; his in danger; his without a guard
-        Bitboard ray[2], slid, zone;  // between our sliders and his king's zone, through any men, and his and ours; what our sliders see
-        Bitboard goal[2], chase[2];  // ours, then his: what a piece can be useful against; where the other's pawns can ever attack
-        int exposure(Square s) const;
+        // Facts of a square the moves share, worked out once, when first asked for: all men that reach it, and what stands on it reaches.
+        mutable Bitboard known = 0, seen = 0;
+        mutable Bitboard reached[64], reach[64];
+        Bitboard reaching(Square s) const;
+        Bitboard hits(PieceType x, Color c, Square s) const;
+        int cheapest(Bitboard men) const;
     };
     struct Encoder {
         int8_t piece[384][Width];
@@ -56,9 +57,8 @@ struct MovePolicy {
         // Rank lanes multiply the board by the move. In the Hidden lanes board and move add up, and the clipped
         // square of the sum speaks for the move.
         float gain, scale[Lanes], offset[Lanes], keyScale[Lanes], out[Hidden];
-        int8_t weight[Lanes][Inputs];
-        int8_t key[Rows][Lanes];
-        int16_t bias[Rows];
+        int8_t weight[Quads][Lanes][4];    // four board numbers at a time, for all lanes
+        struct alignas(16) Row { int8_t key[Lanes]; int16_t bias; } row[Rows];
     } head;
 
     void copy_encoder(const PairWeights& pair);
@@ -70,7 +70,6 @@ struct MovePolicy {
     bool save(const char* path) const;
 };
 static_assert(sizeof(MovePolicy::Encoder) == 100352);
-static_assert(sizeof(MovePolicy::Head) == 4*(1+3*MovePolicy::Lanes+MovePolicy::Hidden) +
-              MovePolicy::Lanes*MovePolicy::Inputs + (MovePolicy::Lanes+2)*MovePolicy::Rows);
+
 
 } // namespace astra63

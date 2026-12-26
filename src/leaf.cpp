@@ -70,6 +70,7 @@ Leaf::Leaf(const Eval::NNUE::Network& net) :
     boards(MAX_PLY + 2),
     states(MAX_PLY + 2),
     ready(MAX_PLY + 2),
+    seen(Seens),
     network(net),
     accumulators(std::make_unique<Eval::NNUE::AccumulatorStack>()),
     caches(std::make_unique<Eval::NNUE::AccumulatorCaches>(net)) {}
@@ -100,8 +101,12 @@ const astra63::PairState& Leaf::ensure_pair_state() {
 }
 
 WDL Leaf::pair_value() {
+    // A capture tried here is often a position of the tree later, and captures in another order meet again.
+    Seen& e = seen[seenKey & (Seens - 1)];
+    if (e.key == seenKey) { return e.value; }
+
     const auto v = weights->pair().eval(boards[depth], ensure_pair_state()).wdl(astra63::Split);
-    return {v.win, v.draw, v.loss};
+    return e = {seenKey, {v.win, v.draw, v.loss}}, e.value;
 }
 
 // The WDL model is calibrated near equality, where centipawns are not, and
@@ -233,14 +238,21 @@ WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply
         if (inCheck && !MoveList<EVASIONS>(pos).size())
             return {0, 0, 1};
         childReusable = false;
-        return pair_value();
+        return seenKey = value_key(pos), pair_value();
     }
 
     WDL   best{0, 0, 1};
     float bestQ = -2;
     if (!inCheck)
     {
-        best = pair_value(), bestQ = best.q();
+        // A mate at a side of the board is exact: no need to ask the pair.
+        if (const Net::Board& b = boards[depth]; astra63::Rim::near(b))
+        {
+            int box, other;
+            if (astra63::Rim::worst(b, astra63::Experts::Sight(b), 1 - b.stm, box, other) == 5)
+                return {1, 0, 0};
+        }
+        seenKey = value_key(pos), best = pair_value(), bestQ = best.q();
         if (bestQ >= beta)
             return best;
         alpha = std::max(alpha, bestQ);
