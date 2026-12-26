@@ -22,6 +22,7 @@
 #define NNUE_ARCHITECTURE_H_INCLUDED
 
 #include <cstdint>
+#include <cstring>
 #include <iosfwd>
 
 #include "features/k32h3.h"
@@ -53,6 +54,8 @@ struct NetworkArchitecture {
     static constexpr IndexType TransformedFeatureDimensions = L1;
     static constexpr int       FC_0_OUTPUTS                 = L2;
     static constexpr int       FC_1_OUTPUTS                 = L3;
+
+    static constexpr int       LastDimensions               = L2 * 2 + L3 * 2;
 
     Layers::AffineTransformSparseInput<TransformedFeatureDimensions, FC_0_OUTPUTS> fc_0;
     Layers::SqrClippedReLU<FC_0_OUTPUTS, WeightScaleBits + 1>                      ac_sqr_0;
@@ -87,7 +90,8 @@ struct NetworkArchitecture {
     }
 
     i32 propagate(const TransformedFeatureType* transformedFeatures,
-                  const NNZInfo<L1>&            nnzInfo) const {
+                  const NNZInfo<L1>&            nnzInfo,
+                  u8*                           last = nullptr) const {  // last: takes the last hidden layer
         struct alignas(CacheLineSize) Buffer {
             alignas(CacheLineSize) typename decltype(fc_0)::OutputBuffer fc_0_out;
             alignas(CacheLineSize) typename decltype(ac_sqr_0)::OutputType
@@ -117,6 +121,8 @@ struct NetworkArchitecture {
 #endif
 
         fc_2.propagate(buffer.concat_buffer, buffer.fc_2_out);
+        if (last)
+            std::memcpy(last, buffer.concat_buffer, LastDimensions);
 
         static_assert(FC_0_OUTPUTS >= 2);
         i32 fwdOut = buffer.fc_2_out[0];

@@ -14,6 +14,7 @@
 
 #include "leaf.h"
 #include "misc.h"
+#include "evaluate.h"
 #include "nnue/network.h"
 #include "policy.h"
 #include "position.h"
@@ -47,6 +48,7 @@ class Engine {
     bool set_position(const std::string& fen, const std::vector<std::string>& moves, bool chess960 = false);
     void play(Move m);  // goes on from the position with a legal move
     Position& position() { return game; }
+    std::string trace_eval() { wait(); return Eval::trace(game, network); }  // as Stockfish prints it
     void      new_game();
 
     // Returns at once; prints bestmove when done. A ponder search runs from

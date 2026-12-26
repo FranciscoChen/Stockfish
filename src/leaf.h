@@ -7,6 +7,8 @@
 #include <memory>
 #include <string>
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 #include "nnue/network.h"
@@ -87,9 +89,9 @@ class Leaf {
     bool rule50        = true;
 
    private:
-    Value qsearch(Position& pos, Value alpha, Value beta, int ply, int qply);
-    WDL   qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply);
-    WDL   pair_value();
+    WDL   qsearch(Position& pos, float alpha, float beta, int ply, int qply);
+    WDL   leaf_value(const Position& pos);
+    WDL   net_value(const Position& pos);
     void  set_board(int i, const Position& pos);
 
     // The pair's boards and states by depth below the search root; a state

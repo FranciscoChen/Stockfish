@@ -57,6 +57,18 @@ struct Engine::Worker {
     std::vector<Node*> path;     // root .. leaf of the current playout
     std::vector<Move>  moves;    // the moves along path
     std::thread        thread;
+    // What the last comparison of a node's children found. Until the others can have caught up,
+    // the same child is best and need not be compared again: the choice is exactly the same.
+    struct Choice {
+        const Node* node = nullptr;
+        u32   visits = 0;                   // of the node, at the comparison
+        int   best = 0, end = 0, numEdges = 0;
+        float puct = 0, others = 0, most = 0;  // the best score of the other visited children, their largest exploration term
+        float visited = 0;                  // the policy mass visited
+        u32   kept = 0;                     // times taken again since
+    };
+    std::vector<Choice> choices = std::vector<Choice>(Choices);
+    static constexpr usize Choices = 1024;
     u64                depthSum = 0;  // of this search's playouts, in plies
     int                deepest  = 0;
 };
@@ -534,6 +546,7 @@ void Engine::work(Worker& w) {
     w.leaf.tbCardinality = tbCardinality, w.leaf.rule50 = tbOptions.rule50;
     w.leaf.reset(w.pos, pair.get());
     w.applied.clear();
+    std::fill(w.choices.begin(), w.choices.end(), Worker::Choice{});
 
     while (!stopWorkers)
     {
@@ -600,11 +613,27 @@ bool Engine::select(Worker& w) {
         const float base    = float(param(CPuctBase));
         const float cpuct   = paramf(CPuct, 1000) + paramf(CPuctFactor, 1000) * std::log((n + base) / base);
         const float puct    = cpuct * std::sqrt(float(visits));
+        Worker::Choice& choice = w.choices[(reinterpret_cast<std::uintptr_t>(node) >> 5) & (Worker::Choices - 1)];
+        int best = -1;
+        if (choice.node == node && visits == choice.visits + choice.kept + 1 && choice.numEdges == node->numEdges)
+        {
+            const Edge&  e     = edges[choice.best];
+            const Node&  child = tree.node(e.child.load(std::memory_order_acquire));
+            const u32    cn    = child.n.load(std::memory_order_relaxed), cf = child.inFlight.load(std::memory_order_relaxed);
+            const float  mine  = child.q() + puct * (e.prior / 65535.0f) / (1 + cn + cf);
+            float        rival = choice.others + choice.most * std::max(0.f, puct / choice.puct - 1);
+            if (choice.end < node->numEdges)
+                rival = std::max(rival, -node->q() - paramf(FpuReduction, 1000) * std::sqrt(choice.visited) + puct * (edges[choice.end].prior / 65535.0f));
+            if (mine > rival + 1e-5f)
+                best = choice.best, ++choice.kept;
+        }
+        if (best < 0)
+        {
         // One pass over the children, each read once. A child without visits
         // is valued at the first-play urgency, which needs the policy mass
         // visited: its score is finished after the pass, with the same
         // arithmetic, so the choice is the same as scoring in a second pass.
-        float visited = 0, score[MAX_MOVES];
+        float visited = 0, score[MAX_MOVES], explore[MAX_MOVES];
         int   pending[MAX_MOVES], np = 0, end = 0, win = -1;
         bool  unvisited = false;
         for (; end < node->numEdges; ++end)
@@ -627,7 +656,7 @@ bool Engine::select(Worker& w) {
             const u32 cf = child.inFlight.load(std::memory_order_relaxed);
             if (cn)
                 visited += prior;
-            const float u = puct * prior / (1 + cn + cf);
+            const float u = explore[end] = puct * prior / (1 + cn + cf);
             if (cn || proven)
                 score[end] = child.q() + u;
             else
@@ -637,7 +666,7 @@ bool Engine::select(Worker& w) {
         for (int k = 0; k < np; ++k)
             score[pending[k]] = fpu + score[pending[k]];
 
-        int best = 0;
+        best = 0;
         if (win >= 0)
             best = win;
         else
@@ -648,6 +677,15 @@ bool Engine::select(Worker& w) {
                     bestScore = score[i], best = i;
             if (unvisited && fpu + puct * (edges[end].prior / 65535.0f) > bestScore)
                 best = end;
+        }
+        choice.node = nullptr;
+        if (win < 0 && !np && best < end)  // a visited child, and nobody else's visits unfinished
+        {
+            choice = {node, visits, best, end, int(node->numEdges), puct, -1e9f, 0, visited, 0};
+            for (int i = 0; i < end; ++i)
+                if (i != best)
+                    choice.others = std::max(choice.others, score[i]), choice.most = std::max(choice.most, explore[i]);
+        }
         }
 
         Edge& edge  = edges[best];

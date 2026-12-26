@@ -278,6 +278,8 @@ bool Uci::command(const std::string& line) {
         engine->stop();
     else if (token == "ponderhit")
         engine->ponderhit();
+    else if (token == "eval")
+        sync_cout << engine->trace_eval() << sync_endl;
     else if (token == "bench")
     {
         int nodes = 2000;
@@ -285,7 +287,7 @@ bool Uci::command(const std::string& line) {
         engine->bench(nodes);
     }
     else if (token == "selfplay")  // training mode: selfplay [sims N] [frc PCT]
-    {                              //   [threads N] [policy FILE | astrapolicy FILE] [net FILE] [games N] [seed N] [men N] [noise PCT] [alpha X100]
+    {                              //   [threads N] [policy FILE | astrapolicy FILE] [net FILE] [games N] [seed N] [men N] [stop N] [finish FD] [noise PCT] [alpha X100]
         SelfPlayConfig config;
         for (std::string key; is >> key;)
         {
@@ -298,6 +300,9 @@ bool Uci::command(const std::string& line) {
             else if (key == "games") is >> config.games;
             else if (key == "seed") is >> config.seed;
             else if (key == "men") is >> config.men;
+            else if (key == "sample") is >> config.sample;
+            else if (key == "stop") is >> config.stop;
+            else if (key == "finish") is >> config.finish;
             else if (key == "noise") is >> config.noise;
             else if (key == "alpha") is >> config.alpha;
             else

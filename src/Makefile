@@ -28,7 +28,7 @@
 ARCH     ?= native
 CXX      ?= g++
 EXE      ?= chessil
-NET      := nn-f12a5c2e781c.nnue
+NET      := nn-36f9fbc7c134.nnue
 
 # Stockfish's build interface, as the chessil.com admin tests use it:
 #   make -j1 build ARCH=x86-64-bmi2 COMP=gcc COMPCXX=g++-12 EXTRALDFLAGS=-static

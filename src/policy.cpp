@@ -33,7 +33,7 @@ const MovePolicyPtr& embedded_policy() {
 }
 
 MovePolicyPtr& selected_policy() {  // through std::atomic_load / atomic_store only
-    static MovePolicyPtr policy = embedded_policy();
+    static MovePolicyPtr policy;  // none: the table
     return policy;
 }
 
