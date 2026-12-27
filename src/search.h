@@ -34,6 +34,7 @@
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
 #include "numa.h"
+#include "pair_eval.h"
 #include "position.h"
 #include "score.h"
 #include "syzygy/tbprobe.h"
@@ -378,6 +379,7 @@ class Worker {
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;
     Eval::NNUE::AccumulatorCaches refreshTable;
+    PairEval                      pairEval;
 
     friend class Stockfish::ThreadPool;
     friend class SearchManager;
