@@ -67,7 +67,6 @@ class Uci {
     explicit Uci(char* argv0) :
         directory(CommandLine::get_binary_directory(argv0).string()),
         engine(std::make_unique<Engine>()) {
-        networkReady = engine->load_network(directory, evalFile);
         load_book(PolicyBookDefault);
     }
 
@@ -75,7 +74,7 @@ class Uci {
 
    private:
     static constexpr const char* PolicyBookDefault = "bt4_it332_policy.bin";
-    // A bare file name is looked up next to the binary, like the network.
+    // A bare file name is looked up next to the binary.
     void load_book(const std::string& file) {
         engine->wait();
         const std::string path =
@@ -83,7 +82,7 @@ class Uci {
         if (load_policy_book(path) && !path.empty())
             sync_cout << "info string loaded policy book " << file << sync_endl;
         else if (!path.empty())
-            sync_cout << "info string policy book " << file << " not found; using the selected policy" << sync_endl;
+            sync_cout << "info string policy book " << file << " not found; using the policy network" << sync_endl;
     }
     void options();
     void setoption(std::istringstream& is);
@@ -91,22 +90,18 @@ class Uci {
     void go(std::istringstream& is);
 
     std::string             directory;
-    std::string             evalFile = EvalFileDefaultName;
     std::unique_ptr<Engine> engine;
-    bool                    networkReady = false;
 };
 
 void Uci::options() {
     std::cout << "option name Threads type spin default 1 min 1 max 1024\n"
               << "option name Hash type spin default 256 min 16 max 32768\n"
-              << "option name EvalFile type string default " << EvalFileDefaultName << "\n"
               << "option name SyzygyPath type string default <empty>\n"
               << "option name SyzygyProbeLimit type spin default 7 min 0 max 7\n"
               << "option name Syzygy50MoveRule type check default true\n"
               << "option name Ponder type check default false\n"
               << "option name PolicyBook type string default " << PolicyBookDefault << "\n"
-              << "option name AstraPolicy type string default <embedded>\n"
-              << "option name AstraPair type string default <embedded>\n";
+              << "option name Nets type string default <embedded>\n";
     for (const Param& p : params)
         std::cout << "option name " << p.name << " type spin default " << p.value << " min "
                   << p.min << " max " << p.max << "\n";
@@ -124,13 +119,6 @@ void Uci::setoption(std::istringstream& is) {
         engine->set_threads(std::max(1, std::stoi(value)));
     else if (name == "Hash")
         engine->set_hash(hashMB = std::max(16, std::stoi(value)));
-    else if (name == "EvalFile")
-    {
-        evalFile     = value;
-        networkReady = engine->load_network(directory, evalFile);
-        sync_cout << "info string " << (networkReady ? "loaded network " : "ERROR: cannot load network ")
-                  << evalFile << sync_endl;
-    }
     else if (name == "SyzygyPath")
     {
         engine->new_game();
@@ -143,27 +131,12 @@ void Uci::setoption(std::istringstream& is) {
     }
     else if (name == "PolicyBook")
         load_book(value);
-    else if (name == "AstraPolicy")
+    else if (name == "Nets")  // value and policy: <embedded> or a file
     {
         engine->wait();
-        if (!load_astra_policy(value))
-            sync_cout << "info string ERROR: cannot load Astra policy " << value << sync_endl;
-        else
-        {
-            engine->new_game();
-            if (value == "<none>")
-                sync_cout << "info string using policy table" << sync_endl;
-            else
-                sync_cout << "info string loaded Astra policy " << value << sync_endl;
-        }
-    }
-    else if (name == "AstraPair")  // <embedded>, a pair.bin, or <none> for Stockfish's NNUE
-    {
-        engine->wait();
-        const bool ok = load_astra(value);
+        const bool ok = load_nets(value);
         engine->new_game();
-        sync_cout << "info string " << (ok ? "leaves valued by the Astra pair " : "ERROR: cannot load Astra pair ")
-                  << value << (ok && !astra() ? " (none: NNUE)" : "") << sync_endl;
+        sync_cout << "info string " << (ok ? "networks " : "ERROR: cannot load networks ") << value << sync_endl;
     }
     else if (name == "Ponder")
         ;  // the GUI decides with go ponder
@@ -238,12 +211,6 @@ void Uci::go(std::istringstream& is) {
         else if (token == "ponder")
             limits.ponder = true;
 
-    if (!networkReady && !astra())  // the pair needs no NNUE
-    {
-        sync_cout << "info string ERROR: no network loaded" << sync_endl;
-        sync_cout << "bestmove 0000" << sync_endl;
-        return;
-    }
     engine->go(limits);
 }
 
@@ -285,7 +252,7 @@ bool Uci::command(const std::string& line) {
         engine->bench(nodes);
     }
     else if (token == "selfplay")  // training mode: selfplay [sims N] [frc PCT]
-    {                              //   [threads N] [policy FILE | astrapolicy FILE] [net FILE] [games N] [seed N] [men N] [noise PCT] [alpha X100]
+    {                              //   [threads N] [net FILE] [games N] [seed N] [men N] [stop N] [finish FD] [noise PCT] [alpha X100]
         SelfPlayConfig config;
         for (std::string key; is >> key;)
         {
@@ -293,11 +260,12 @@ bool Uci::command(const std::string& line) {
             else if (key == "net") is >> config.netFile;
             else if (key == "frc") is >> config.frcPct;
             else if (key == "threads") is >> config.threads;
-            else if (key == "policy") is >> config.policyFile;
-            else if (key == "astrapolicy") is >> config.astraPolicyFile;
             else if (key == "games") is >> config.games;
             else if (key == "seed") is >> config.seed;
             else if (key == "men") is >> config.men;
+            else if (key == "sample") is >> config.sample;
+            else if (key == "stop") is >> config.stop;
+            else if (key == "finish") is >> config.finish;
             else if (key == "noise") is >> config.noise;
             else if (key == "alpha") is >> config.alpha;
             else
@@ -306,19 +274,12 @@ bool Uci::command(const std::string& line) {
                 return true;
             }
         }
-        if (!config.astraPolicyFile.empty() && !config.policyFile.empty())
+        // A missing file must not silently produce a training stream from other networks.
+        if (!config.netFile.empty() && !load_nets(config.netFile))
         {
-            sync_cout << "info string ERROR: specify one selfplay policy" << sync_endl;
+            sync_cout << "info string ERROR: cannot load networks " << config.netFile << sync_endl;
             return true;
         }
-        // A missing model must not silently produce a training stream from another prior.
-        if (!config.astraPolicyFile.empty() && !load_astra_policy(config.astraPolicyFile))
-        {
-            sync_cout << "info string ERROR: cannot load Astra policy " << config.astraPolicyFile << sync_endl;
-            return true;
-        }
-        if (!config.policyFile.empty())
-            load_astra_policy("<none>");
         config.hashMB    = hashMB;  // the games' engines share the Hash
         config.tbOptions = engine->tbOptions;
         engine->set_hash(16);

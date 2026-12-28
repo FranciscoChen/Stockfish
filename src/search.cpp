@@ -9,7 +9,6 @@
 #include <iostream>
 #include <sstream>
 
-#include "astra/move_policy.h"
 #include "movegen.h"
 #include "params.h"
 #include "rootmove.h"
@@ -37,7 +36,7 @@ void lock(Node& n) {
 }
 void unlock(Node& n) { n.lock.store(false, std::memory_order_release); }
 
-// The Astra pair's own scale: 100 is what a pawn adds to its win/loss logit,
+// The scale of the pair of 2026-12: 100 is what a pawn added to its win/loss logit,
 // ln(win / loss) / 2, draws aside. Measured by removing each pawn of 50,000
 // positions: 0.60 with 32 pieces on the board, 1.16 with 16, 1.94 with 4.
 int to_cp(float q, float d, int pieces) {
@@ -49,8 +48,6 @@ int to_cp(float q, float d, int pieces) {
 }  // namespace
 
 struct Engine::Worker {
-    explicit Worker(const Eval::NNUE::Network& net) :
-        leaf(net) {}
     Position           pos;
     Leaf               leaf;
     std::vector<Move>  applied;  // moves on pos beyond the root
@@ -62,7 +59,7 @@ struct Engine::Worker {
 };
 
 Engine::Engine(int megabytes) {
-    select_networks();
+    weights = nets();
     tree.resize(megabytes);
     set_position(StartFEN, {});
 }
@@ -84,28 +81,12 @@ void Engine::set_hash(int megabytes) {
     treeFen.clear();
 }
 
-bool Engine::load_network(const std::string& directory, const std::string& file) {
-    wait();
-    network.load(directory, file, evalFile);
-    new_game();
-    workersStale = true;
-    const std::string wanted = file.empty() ? std::string(evalFile.defaultName) : file;
-    return evalFile.current && evalFile.current->string() == wanted;
-}
-
-// Pin both models through the game, including concurrent selfplay reloads.
-void Engine::select_networks() {
-    pair             = astra();
-    policy           = astra_policy();
-    policySharesPair = policy && pair && policy->shares(*pair);
-}
-
 void Engine::new_game() {
     wait();
     tree.clear();
     tree.values.clear();
     treeFen.clear();
-    select_networks();
+    weights = nets();
     expectedQ[WHITE] = expectedQ[BLACK] = 2;
 }
 
@@ -333,7 +314,7 @@ void Engine::run() {
     {
         workers.clear();
         for (int i = 0; i < threadCount; ++i)
-            workers.push_back(std::make_unique<Worker>(network));
+            workers.push_back(std::make_unique<Worker>());
         workersStale = false;
     }
 
@@ -532,7 +513,7 @@ void Engine::work(Worker& w) {
     w.pos.set(game.fen(), game.is_chess960());
     w.pos.copy_state_infos(game);
     w.leaf.tbCardinality = tbCardinality, w.leaf.rule50 = tbOptions.rule50;
-    w.leaf.reset(w.pos, pair.get());
+    w.leaf.reset(weights.get());
     w.applied.clear();
 
     while (!stopWorkers)
@@ -760,7 +741,7 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
     }
 
     float priors[MAX_MOVES];
-    policy_priors(pos, list, count, priors, policy.get(), policySharesPair ? &w.leaf : nullptr);
+    policy_priors(pos, list, count, priors, w.leaf);
     if (!ply && rootNoise.share > 0)
         noise_priors(priors, count);
     // Edges by prior, after the first visit's best capture: its value is known,

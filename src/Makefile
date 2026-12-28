@@ -28,7 +28,6 @@
 ARCH     ?= native
 CXX      ?= g++
 EXE      ?= chessil
-NET      := nn-f12a5c2e781c.nnue
 
 # Stockfish's build interface, as the chessil.com admin tests use it:
 #   make -j1 build ARCH=x86-64-bmi2 COMP=gcc COMPCXX=g++-12 EXTRALDFLAGS=-static
@@ -42,13 +41,12 @@ endif
 CLANG := $(shell $(CXX) --version 2>/dev/null | grep -qi clang && echo yes)
 DEBUG    ?= no
 
-SRCS = main.cpp uci.cpp search.cpp selfplay.cpp tree.cpp leaf.cpp policy.cpp move_policy.cpp \
-       attacks.cpp bitboard.cpp evaluate.cpp memory.cpp misc.cpp movegen.cpp position.cpp \
-       syzygy/tbprobe.cpp nnue/network.cpp nnue/nnue_accumulator.cpp nnue/nnue_misc.cpp \
-       nnue/features/full_threats.cpp nnue/features/k32h3.cpp nnue/features/pp_3wide.cpp
+SRCS = main.cpp uci.cpp search.cpp selfplay.cpp tree.cpp leaf.cpp policy.cpp \
+       attacks.cpp bitboard.cpp memory.cpp misc.cpp movegen.cpp position.cpp \
+       syzygy/tbprobe.cpp
 OBJS = $(SRCS:.cpp=.o)
 
-CXXFLAGS += -std=c++17 -Wall -Wextra -Wcast-qual -fno-exceptions -pthread \
+CXXFLAGS += -std=c++20 -Wall -Wextra -Wcast-qual -fno-exceptions -pthread \
             -DIS_64BIT -DNNUE_EMBEDDING_OFF
 LDFLAGS  += -pthread $(EXTRALDFLAGS)
 
@@ -147,18 +145,15 @@ endif
 
 all: $(EXE)
 
-build: $(EXE) $(NET)
-
-$(NET):
-	curl -fsSL --retry 3 -o $@.part https://tests.stockfishchess.org/api/nn/$@
-	test "$$( (sha256sum 2>/dev/null || shasum -a 256) < $@.part | cut -c1-12)" = "$(word 2,$(subst -, ,$(basename $@)))"
-	mv $@.part $@
+build: $(EXE)
 
 $(EXE): $(OBJS)
 	$(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(LDFLAGS)
 
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+leaf.o: astra/nets.bin
 
 -include $(OBJS:.o=.d)
 
@@ -172,6 +167,14 @@ profile-build:
 	rm -f $(OBJS:.o=.gcda) chessil.profraw chessil.profdata
 
 clean:
-	rm -f $(EXE) $(OBJS) $(OBJS:.o=.d) $(OBJS:.o=.gcda) chessil.profraw chessil.profdata
+	rm -f $(EXE) $(TRAIN_TOOLS) $(OBJS) $(OBJS:.o=.d) $(OBJS:.o=.gcda) chessil.profraw chessil.profdata
 
 .PHONY: all build profile-build clean
+
+# The value trainer's stream tools.
+TRAIN_TOOLS = policy_feed train_dedup train_merge last_game
+.PHONY: train-tools
+train-tools: $(TRAIN_TOOLS)
+
+$(TRAIN_TOOLS): %: ../tools/%.cpp position.o movegen.o bitboard.o attacks.o memory.o misc.o syzygy/tbprobe.o ../tools/net_record.h ../tools/train_stream.h
+	$(CXX) $(CXXFLAGS) -o $@ $< $(filter %.o,$^) $(LDFLAGS)

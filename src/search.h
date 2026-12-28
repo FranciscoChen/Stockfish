@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Multi-threaded MCTS, adapted from Lc0's classic search: PUCT selection with
 // FPU reduction, in-flight visit counts, proven-result propagation and tree
-// reuse. Leaves are valued by an NNUE quiescence search instead of a network.
+// reuse. Leaves are valued by a quiescence search over the value network.
 #ifndef SEARCH_H_INCLUDED
 #define SEARCH_H_INCLUDED
 
@@ -14,7 +14,6 @@
 
 #include "leaf.h"
 #include "misc.h"
-#include "nnue/network.h"
 #include "policy.h"
 #include "position.h"
 #include "syzygy/tbprobe.h"
@@ -39,7 +38,6 @@ class Engine {
 
     void set_threads(int n);
     void set_hash(int megabytes);
-    bool load_network(const std::string& directory, const std::string& file);
     void set_syzygy(const std::string& paths) { Tablebases::init(paths); }
     Tablebases::Options tbOptions;
 
@@ -83,7 +81,6 @@ class Engine {
    private:
     struct Worker;
 
-    void select_networks();
     void run();
     void work(Worker& w);
     bool select(Worker& w);
@@ -107,16 +104,12 @@ class Engine {
     u32  child_of(Node& node, Move m);
     Move best_move(Node& node);
 
-    Eval::NNUE::Network                  network;
-    Eval::NNUE::EvalFile                 evalFile;
     std::vector<std::unique_ptr<Worker>> workers;
     int                                  threadCount  = 1;
-    bool                                 workersStale = true;  // network or thread count changed
+    bool                                 workersStale = true;  // thread count changed
     std::thread                          coordinator;
     Tree                                 tree;
-    std::shared_ptr<const AstraWeights>  pair;
-    std::shared_ptr<const astra63::MovePolicy> policy;
-    bool                                 policySharesPair = false;
+    std::shared_ptr<const Nets>          weights;  // the game's
     int                                  cuts = 0;
 
     Position          game;

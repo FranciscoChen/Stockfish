@@ -14,6 +14,8 @@
 //                                        (absent when the move was forced)
 //   0xFFF2 move                          the move played in the game
 //   0xFFF3 result                        the game's end
+//   0xFFF6 pieces                        instead of 0xFFF3: handed over unfinished (option stop), for an
+//                                        engine with the option finish, whose stream has the whole game
 // A game's records are written together; a reader replays the game from its moves.
 #include "selfplay.h"
 
@@ -22,7 +24,9 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <deque>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -65,17 +69,68 @@ int terminal(Position& p, int legal, int men) {
     return std::abs(dtz) + p.rule50_count() <= 100 ? sign : 0;
 }
 
-// Plays one game on the engine; returns its records.
-std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937_64& rng, Engine::Report& total) {
+// The unfinished games of a descriptor, read ahead a few at a time.
+class Handed {
+   public:
+    Handed(int fd, size_t limit) {
+        if (FILE* in = fd < 0 ? nullptr : fdopen(fd, "rb"))
+            std::thread([this, in, limit] {
+                std::vector<u16> game;
+                auto             take = [&](size_t n) {
+                    game.resize(game.size() + n);
+                    return std::fread(game.data() + game.size() - n, 2, n, in) == n;
+                };
+                while (take(2) && (game[game.size() - 2] != 0xFFF4 || take(2 * size_t(game.back()))))
+                    if (game[game.size() - 2] == 0xFFF6)
+                    {
+                        std::unique_lock<std::mutex> hold(mutex);
+                        room.wait(hold, [&] { return games.size() < limit; });
+                        games.push_back(std::move(game));
+                        game.clear();
+                    }
+                std::cerr << "info string no more games to finish" << std::endl;
+            }).detach();
+    }
+    std::vector<u16> next() {  // empty: none waits
+        std::lock_guard<std::mutex> hold(mutex);
+        std::vector<u16>            game;
+        if (!games.empty())
+            game = std::move(games.front()), games.pop_front(), room.notify_one();
+        return game;
+    }
+
+   private:
+    std::mutex                   mutex;
+    std::condition_variable      room;
+    std::deque<std::vector<u16>> games;
+};
+
+// Plays one game on the engine, or a handed one on to its end; returns its records.
+std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937_64& rng, Engine::Report& total,
+                      std::vector<u16> out) {
+    const bool handed = !out.empty();
     auto start = [&] { return std::uniform_int_distribution<int>(0, 959)(rng); };
     const bool frc    = std::uniform_int_distribution<int>(0, 99)(rng) < config.frcPct;
     const int  number = frc ? start() : 518, numberB = frc ? start() : 518;  // white's, black's
-    std::vector<u16> out{0xFFF0, u16(number)};
-    if (numberB != number)
-        out.insert(out.end(), {0xFFF5, u16(numberB)});
-    engine.set_position(Train::chess960_fen(number, numberB), {}, true);
+    if (!handed)
+    {
+        out = {0xFFF0, u16(number)};
+        if (numberB != number)
+            out.insert(out.end(), {0xFFF5, u16(numberB)});
+    }
+    engine.set_position(Train::chess960_fen(out[1], out.size() > 3 && out[2] == 0xFFF5 ? out[3] : out[1]), {}, true);
     engine.new_game();
+    if (handed)
+    {
+        out.resize(out.size() - 2);  // 0xFFF6
+        for (size_t i = 2; i < out.size(); i += 2 + (out[i] == 0xFFF4 ? 2 * size_t(out[i + 1]) : 0))
+            if (out[i] == 0xFFF2)
+                engine.play(Move(out[i + 1]));
+    }
 
+    int ply = 0;
+    for (size_t i = 2; handed && i < out.size(); i += 2 + (out[i] == 0xFFF4 ? 2 * size_t(out[i + 1]) : 0))
+        ply += out[i] == 0xFFF2;
     Position& pos = engine.position();
     int       result;  // for the side to move at the end
     for (;;)
@@ -84,6 +139,11 @@ std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937
         const int n = int(generate<ALL>(pos, list) - list);
         if ((result = terminal(pos, n, config.men)) != 2)
             break;
+        if (popcount(pos.pieces()) <= config.stop)
+        {
+            out.insert(out.end(), {0xFFF6, u16(popcount(pos.pieces()))});
+            return out;
+        }
         Move move = list[0];
         if (n > 1)
         {
@@ -94,12 +154,20 @@ std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937
             u64 sum = 0;
             for (const auto& m : r.moves)
                 sum += m.visits;
+            if (ply < config.sample)  // or every game would open alike: a deep search has one favourite
+            {
+                u64 pick = std::uniform_int_distribution<u64>(0, sum - 1)(rng);
+                for (const auto& m : r.moves)
+                    if (pick < m.visits) { move = m.move; break; }
+                    else pick -= m.visits;
+            }
             out.insert(out.end(), {0xFFF4, u16(r.moves.size())});
             for (const auto& m : r.moves)
                 out.insert(out.end(), {m.move.raw(), u16(std::lround(65535.0 * m.visits / sum))});
         }
         out.insert(out.end(), {0xFFF2, move.raw()});
         engine.play(move);
+        ++ply;
     }
     const int white = pos.side_to_move() == WHITE ? result : -result;
     out.insert(out.end(), {0xFFF3, u16(white + 1)});
@@ -120,24 +188,15 @@ bool changed(const std::string& file, time_t& time) {
 void selfplay(const SelfPlayConfig& config) {
     std::fwrite("CHSLSP1\n", 1, 8, stdout);
     std::mutex       outMutex, loadMutex;
-    time_t           policyTime = 0, headTime = 0, netTime = 0;
+    time_t           netTime = 0;
     std::atomic<u64> games{0};
-    auto reload = [&] {  // the policy table and the pair, when their files changed
+    auto reload = [&] {  // the networks, when their file changed
         std::lock_guard<std::mutex> hold(loadMutex);
-        if (changed(config.policyFile, policyTime))
-            std::cerr << "info string game " << games
-                      << (load_policy_table(config.policyFile) ? ": policy loaded from " : ": policy unreadable: ")
-                      << config.policyFile << std::endl;
-        if (changed(config.astraPolicyFile, headTime))
-            std::cerr << "info string game " << games
-                      << (load_astra_policy(config.astraPolicyFile) ? ": Astra policy loaded from "
-                                                                  : ": Astra policy unreadable: ")
-                      << config.astraPolicyFile << std::endl;
         if (changed(config.netFile, netTime))
-            std::cerr << "info string game " << games
-                      << (load_astra(config.netFile) ? ": network loaded from " : ": network unreadable: ")
-                      << config.netFile << std::endl;
+            std::cerr << "info string game " << games << (load_nets(config.netFile) ? ": networks loaded" : ": networks unreadable")
+                      << std::endl;
     };
+    Handed                   handed(config.finish, 2 * config.threads);
     std::vector<std::thread> threads;
     for (int t = 0; t < config.threads; ++t)
         threads.emplace_back([&, t] {
@@ -149,7 +208,7 @@ void selfplay(const SelfPlayConfig& config) {
             {
                 reload();
                 Engine::Report         r;
-                const std::vector<u16> out = play(*engine, config, rng, r);
+                const std::vector<u16> out = play(*engine, config, rng, r, handed.next());
                 std::lock_guard<std::mutex> hold(outMutex);
                 std::fwrite(out.data(), 2, out.size(), stdout);
                 std::fflush(stdout);

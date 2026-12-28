@@ -3,36 +3,54 @@
 // pruning, evasions when in check) without its tables and history heuristics.
 #include "leaf.h"
 
-#include <cstdio>
-
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
-#include "evaluate.h"
-#include "astra/pair_weights.h"
+#include "incbin/incbin.h"
 #include "movegen.h"
 #include "params.h"
 #include "syzygy/tbprobe.h"
-#include "uci.h"
+
+INCBIN(Nets, "astra/nets.bin");
 
 namespace Stockfish {
 
 namespace {
-using PairPtr = std::shared_ptr<const AstraWeights>;
+using NetsPtr = std::shared_ptr<const Nets>;
 
-const PairPtr& embedded() {
-    static const PairPtr pair = [] {
-        auto w = std::make_shared<AstraWeights>();
-        astra63::check(w->decode(AstraPairBytes, sizeof AstraPairBytes),
-                       "invalid embedded Astra pair");
-        return w;
-    }();
-    return pair;
+// A file: the value network as its trainer writes it (every table, then for each
+// of the 8 sets its layers, output weights and bias), then the policy's tables.
+NetsPtr decode(const unsigned char* p, usize size) {
+    auto       n    = std::make_shared<Nets>();
+    const auto take = [&](void* to, usize k) {
+        const bool ok = size >= k;
+        if (ok)
+            std::memcpy(to, p, k), p += k, size -= k;
+        return ok;
+    };
+    auto& v  = n->value;
+    bool  ok = take(v.piece, sizeof v.piece) && take(v.opponent, sizeof v.opponent)
+           && take(v.pair, offsetof(trial::ValueWeights, site) + sizeof v.site - offsetof(trial::ValueWeights, pair));
+    for (auto& s : v.stage)
+    {
+        ok = ok && take(s.first.weight, sizeof s.first.weight) && take(s.first.bias, sizeof s.first.bias);
+        for (auto& d : s.deep)
+            ok = ok && take(d.weight, sizeof d.weight) && take(d.bias, sizeof d.bias);
+        ok = ok && take(s.out, sizeof s.out) && take(&s.bias, 4);
+    }
+    ok = ok && take(&n->policy, sizeof n->policy) && !size;
+    return ok ? n : nullptr;
 }
 
-PairPtr& selected() {  // through std::atomic_load / atomic_store only
-    static PairPtr pair = embedded();
-    return pair;
+const NetsPtr& embedded() {
+    static const NetsPtr n = decode(gNetsData, gNetsSize);
+    return n;
+}
+
+NetsPtr& selected() {  // through std::atomic_load / atomic_store only
+    static NetsPtr n = embedded();
+    return n;
 }
 
 // Outside check, prove a legal move exists cheaply before generating the full list.
@@ -47,165 +65,73 @@ bool stalemate(const Position& pos) {
 
 }  // namespace
 
-bool load_astra(const std::string& file) {
-    PairPtr pair;  // <none>
+bool load_nets(const std::string& file) {
+    NetsPtr n;
     if (file.empty() || file == "<embedded>")
-        pair = embedded();
-    else if (file != "<none>")
+        n = embedded();
+    else if (FILE* f = std::fopen(file.c_str(), "rb"))
     {
-        auto w = std::make_shared<AstraWeights>();
-        if (!w->load(file.c_str()))
-            return false;
-        pair = std::move(w);
+        std::vector<unsigned char> bytes(sizeof(Nets) + 1);
+        bytes.resize(std::fread(bytes.data(), 1, bytes.size(), f));
+        std::fclose(f);
+        n = decode(bytes.data(), bytes.size());
     }
-    std::atomic_store(&selected(), pair);
-    return true;
+    if (n)
+        std::atomic_store(&selected(), n);
+    return bool(n);
 }
 
-PairPtr astra() {
-    return std::atomic_load(&selected());
-}
+NetsPtr nets() { return std::atomic_load(&selected()); }
 
-Leaf::Leaf(const Eval::NNUE::Network& net) :
-    boards(MAX_PLY + 2),
+Leaf::Leaf() :
     states(MAX_PLY + 2),
     ready(MAX_PLY + 2),
-    network(net),
-    accumulators(std::make_unique<Eval::NNUE::AccumulatorStack>()),
-    caches(std::make_unique<Eval::NNUE::AccumulatorCaches>(net)) {}
+    seen(Seens) {}
 
-void Leaf::set_board(int i, const Position& pos) {
-    Net::Board& b = boards[i];
-    b.stm    = pos.side_to_move();
-    b.rule50 = std::min(pos.rule50_count(), 127);
-    b.occ    = pos.pieces();
-    for (Color c : {WHITE, BLACK})
-        for (PieceType t = PAWN; t <= KING; ++t)
-            b.by[c][t] = pos.pieces(c, t);
-    ready[i] = 0;
+// The armies are brought up to date in one step from the deepest ready ply
+// above, however many moves lie between.
+int Leaf::think(const Position& pos) {
+    if (!ready[depth])
+    {
+        int j = depth - 1;
+        while (j >= 0 && !ready[j])
+            --j;
+        weights->value.advance(states[depth], j < 0 ? nullptr : &states[j], pos);
+        ready[depth] = 1;
+    }
+    return weights->value.evaluate(states[depth], pos, context);
 }
 
-// The state is computed in one step from the deepest ready one above it, however
-// many moves lie between.
-const astra63::PairState& Leaf::ensure_pair_state() {
-    const astra63::Pair pair = weights->pair();
-    int                 j    = depth;
-    while (j >= 0 && !ready[j])
-        --j;
-    if (j < 0)
-        pair.rebuild(states[0], boards[0]), ready[0] = 1, j = 0;
-    if (j < depth)
-        pair.advance(states[depth], states[j], boards[j], boards[depth]), ready[depth] = 1;
-    return states[depth];
+WDL Leaf::value(const Position& pos) {
+    // A capture tried here is often a position of the tree later, and captures in another order meet again.
+    const u64 key = value_key(pos);
+    Seen&     e   = seen[key & (Seens - 1)];
+    if (e.key != key)
+    {
+        const float q = std::tanh(think(pos) / ValueUnit);
+        e = {key, {(1 + q) / 2, 0, (1 - q) / 2}};
+    }
+    return e.value;
 }
 
-WDL Leaf::pair_value() {
-    const auto v = weights->pair().eval(boards[depth], ensure_pair_state()).wdl(astra63::Split);
-    return {v.win, v.draw, v.loss};
-}
-
-// The WDL model is calibrated near equality, where centipawns are not, and
-// flat once a side is clearly winning, where centipawns still rank positions
-// (and fall as the 50-move count grows). Q keeps TailWeight of its range for
-// tanh(pawns / TailScale), so it still prefers +9 to +4 and progress to
-// shuffling, while a proven result stays above any evaluation.
-WDL to_wdl(Value v, const Position& pos) {
-    const float w    = UCIEngine::win_rate_model(v, pos);
-    const float l    = UCIEngine::win_rate_model(-v, pos);
-    const float tail = paramf(TailWeight, 1000);
-    const float q    = (1 - tail) * (w - l)
-                  + tail * std::tanh(UCIEngine::to_cp(v, pos) / (100 * paramf(TailScale, 100)));
-    const float d    = std::min(1 - w - l, 1 - std::abs(q));
-    return {(1 - d + q) / 2, d, (1 - d - q) / 2};
+void Leaf::policy(const Position& pos, const Move* moves, int n, int* out) {
+    think(pos);
+    weights->policy.logits(pos, context, moves, n, out);
 }
 
 WDL Leaf::evaluate(Position& pos, int ply) {
     ++valued;
-    best = Move::none();
+    best          = Move::none();
     childReusable = true;
-    if (weights)
-    {
-        const WDL v = qsearch_pair(pos, -2, 2, ply, 0);
-        if (best)
-            bestChild = {v.l, v.d, v.w};
-        return v;
-    }
-    const Value v   = qsearch(pos, -VALUE_INFINITE, VALUE_INFINITE, ply, 0);
+    const WDL v   = search(pos, -2, 2, ply, 0);
     if (best)
-    {
-        do_move(pos, best);
-        bestChild = to_wdl(-v, pos);
-        undo_move(pos, best);
-    }
-    return to_wdl(v, pos);
+        bestChild = {v.l, v.d, v.w};
+    return v;
 }
 
-Value Leaf::qsearch(Position& pos, Value alpha, Value beta, int ply, int qply) {
-    ++qnodes;
-    const bool inCheck = pos.checkers();
-
-    if (ply >= MAX_PLY - 2 || qply >= param(QSearchPlies))
-    {
-        childReusable = false;
-        return inCheck ? VALUE_DRAW : Eval::evaluate(network, pos, *accumulators, *caches);
-    }
-
-    Value best = -VALUE_INFINITE;
-    if (!inCheck)
-    {
-        best = Eval::evaluate(network, pos, *accumulators, *caches);
-        if (best >= beta)
-            return best;
-        alpha = std::max(alpha, best);
-    }
-
-    ExtMove moves[MAX_MOVES];
-    ExtMove* end = moves;
-    {
-        Move list[MAX_MOVES];
-        Move* last = inCheck ? generate<EVASIONS>(pos, list) : generate<CAPTURES>(pos, list);
-        for (Move* m = list; m != last; ++m)
-        {
-            // Most valuable victim first, then least valuable attacker.
-            const Piece victim = pos.piece_on(m->to_sq());
-            *end         = *m;
-            end++->value = 8 * PieceValue[victim] - type_of(pos.moved_piece(*m))
-                         + (m->type_of() == PROMOTION ? QueenValue : 0);
-        }
-    }
-    std::sort(moves, end, [](const ExtMove& a, const ExtMove& b) { return a.value > b.value; });
-
-    for (ExtMove* m = moves; m != end; ++m)
-    {
-        if (!inCheck && !pos.see_ge(*m))
-            continue;
-
-        do_move(pos, *m);
-        const Value v = -qsearch(pos, -beta, -alpha, ply + 1, qply + 1);
-        undo_move(pos, *m);
-
-        if (v > best)
-        {
-            best = v;
-            if (!qply && v > alpha)
-                this->best = *m;
-            if (v > alpha)
-            {
-                alpha = v;
-                if (v >= beta)
-                    break;
-            }
-        }
-    }
-
-    // In check with no legal evasion: mated.
-    return inCheck && end == moves ? mated_in(ply) : best;
-}
-
-// The same search over the pair's values (Q = win - loss decides), keeping the
-// chosen line's draw probability. At its depth limit it values checks too:
-// the pair has a fact for them.
-WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply) {
+// Q = win - loss decides. At the depth limit it values checks too: the network
+// sees them among the attacks on the king.
+WDL Leaf::search(Position& pos, float alpha, float beta, int ply, int qply) {
     ++qnodes;
     const bool inCheck = pos.checkers();
 
@@ -233,14 +159,14 @@ WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply
         if (inCheck && !MoveList<EVASIONS>(pos).size())
             return {0, 0, 1};
         childReusable = false;
-        return pair_value();
+        return value(pos);
     }
 
     WDL   best{0, 0, 1};
     float bestQ = -2;
     if (!inCheck)
     {
-        best = pair_value(), bestQ = best.q();
+        best = value(pos), bestQ = best.q();
         if (bestQ >= beta)
             return best;
         alpha = std::max(alpha, bestQ);
@@ -267,7 +193,7 @@ WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply
             continue;
 
         do_move(pos, *m);
-        const WDL c = qsearch_pair(pos, -beta, -alpha, ply + 1, qply + 1);
+        const WDL c = search(pos, -beta, -alpha, ply + 1, qply + 1);
         undo_move(pos, *m);
         const WDL   v{c.l, c.d, c.w};
         const float q = v.q();

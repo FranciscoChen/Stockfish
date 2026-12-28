@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Leaf evaluation: a quiescence search over the Astra pair's win/draw/loss
-// (the value net phase 2 trains), or over Stockfish's NNUE mapped to WDL.
+// Leaf evaluation: a quiescence search over the value network, whose one
+// unbounded number is the logit of win - loss.
 #ifndef LEAF_H_INCLUDED
 #define LEAF_H_INCLUDED
 
 #include <memory>
 #include <string>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
-#include "nnue/network.h"
-#include "nnue/nnue_accumulator.h"
+#include "astra/policy.h"
 #include "position.h"
 #include "types.h"
-#include "astra/stack.h"
 
 namespace Stockfish {
 
@@ -22,12 +23,16 @@ struct WDL {
     float q() const { return w - l; }
 };
 
-using AstraWeights = astra63::PairWeights;
-// The pair leaves are valued by: the embedded one, one loaded from a file
-// (UCI AstraPair), or none (<none>: Stockfish's NNUE). False if the file is unusable.
-// A game keeps the pair it began with (Engine::new_game) while another is loaded.
-bool load_astra(const std::string& file);
-std::shared_ptr<const AstraWeights> astra();
+// Value and policy, always loaded together: the policy reads the value's layers.
+struct Nets {
+    trial::ValueWeights  value;
+    trial::PolicyWeights policy;
+};
+// The networks in use: the embedded ones, or a file's (UCI Nets). False, changing
+// nothing, if the file is unusable. A game keeps the networks it began with
+// (Engine::new_game) while others are loaded.
+bool load_nets(const std::string& file);
+std::shared_ptr<const Nets> nets();
 
 // Material-only dead positions. Two knights can still mate with cooperation.
 inline bool insufficient_material(const Position& pos) {
@@ -40,33 +45,31 @@ inline bool insufficient_material(const Position& pos) {
     return !pos.pieces(KNIGHT) && (!(bishops & dark) || !(bishops & ~dark));
 }
 
-// One per search thread. Moves go through do_move/undo_move so the NNUE
-// accumulators, or the pair's states, follow the board incrementally: a
-// playout only updates the plies where its path differs from the previous one.
+// One per search thread. Moves go through do_move/undo_move; the armies follow
+// the board from the nearest ready ply when a value is first asked for.
 class Leaf {
    public:
-    explicit Leaf(const Eval::NNUE::Network& network);
+    Leaf();
 
-    void reset(const Position& pos, const AstraWeights* pair) {
-        accumulators->reset();
-        weights = pair;
+    void reset(const Nets* n) {
+        if (n != weights) std::fill(seen.begin(), seen.end(), Seen{});
+        weights = n;
         depth   = 0;
-        set_board(0, pos);
+        ready[depth] = 0;
     }
     void do_move(Position& pos, Move m) {
-        Dirties& dirties = accumulators->push(pos);
-        pos.do_move(m, pos.gives_check(m), dirties);
-        set_board(++depth, pos);
+        pos.do_move(m);
+        ++depth;
+        ready[depth] = 0;
     }
     void undo_move(Position& pos, Move m) {
         pos.undo_move(m);
-        accumulators->pop();
         --depth;
     }
 
-    // Available to a policy sharing this game's Pair embeddings. A value
-    // cache hit can leave this ply's accumulators unmaterialized.
-    const astra63::PairState& ensure_pair_state();
+    // The policy's score of each move, in units of 1 / PolicyUnit.
+    static constexpr float ValueUnit = 8192, PolicyUnit = 2048;
+    void policy(const Position& pos, const Move* moves, int n, int* out);
 
     // Quiescence value of pos for the side to move; ply is the distance from
     // the search root and bounds the total depth. When a move beats standing
@@ -85,26 +88,19 @@ class Leaf {
     bool rule50        = true;
 
    private:
-    Value qsearch(Position& pos, Value alpha, Value beta, int ply, int qply);
-    WDL   qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply);
-    WDL   pair_value();
-    void  set_board(int i, const Position& pos);
+    WDL  search(Position& pos, float alpha, float beta, int ply, int qply);
+    WDL  value(const Position& pos);
+    int  think(const Position& pos);  // the value network; leaves its layers and maps in context
 
-    // The pair's boards and states by depth below the search root; a state
-    // is computed when first needed, from the deepest ready one above it.
-    std::vector<Net::Board>          boards;
-    std::vector<astra63::PairState>  states;
-    std::vector<char>                ready;
-    int                              depth   = 0;
-    const AstraWeights*              weights = nullptr;
-
-    const Eval::NNUE::Network&                   network;
-    std::unique_ptr<Eval::NNUE::AccumulatorStack>  accumulators;
-    std::unique_ptr<Eval::NNUE::AccumulatorCaches> caches;
+    std::vector<trial::State> states;  // by depth below the search root
+    std::vector<char>         ready;
+    trial::Context            context;
+    struct Seen { u64 key = 0; WDL value; };
+    static constexpr usize Seens = 16384;
+    std::vector<Seen> seen;
+    int               depth   = 0;
+    const Nets*       weights = nullptr;
 };
-
-// Stockfish's calibrated cp -> WDL model, for the side to move.
-WDL to_wdl(Value v, const Position& pos);
 
 // Key for leaf values: the position and its 50-move count, which evaluate() scales by.
 inline u64 value_key(const Position& pos) {

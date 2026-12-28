@@ -431,7 +431,6 @@ inline void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {
 }
 
 inline void Position::do_move(Move m) {
-    new (&scratchDirties.dirtyThreats) DirtyThreats;
     do_move(m, gives_check(m), scratchDirties);
 }
 
