@@ -137,6 +137,10 @@ int main(int argc, char** argv) {
                     keep(s);
             played.clear();
         }
+        else if (tag == 0xFFF7)  // a blunder mark: for the value
+        {
+            if (!read(&x, 2)) break;
+        }
         else if (tag == 0xFFF1)  // a playout: not for the policy
         {
             u16 h[3];

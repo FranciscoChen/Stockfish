@@ -10,23 +10,23 @@ struct Param {
     int         value, min, max;
 };
 
-// Defaults: SPSA, 41,000 games at 10+0.1, 2026-12-26. Policy terms are in centi-nats relative to
+// Defaults: SPSA, 4,800 games at 5+0.05 with the networks of 2026-12-28, from the values of 41,000 games at 10+0.1. Policy terms are in centi-nats relative to
 // the best quiet move's logit; time terms in percent or milliseconds.
 #define CHESSIL_PARAMS(X) \
-    X(CPuct, 952, 0, 10000)            /* x1000 */ \
-    X(CPuctBase, 15812, 1, 1000000) \
-    X(CPuctFactor, 3551, 0, 20000)      /* x1000 */ \
-    X(FpuReduction, 90, 0, 2000)       /* x1000 */ \
-    X(PolicyTemp, 120, 10, 500)         /* x100 */ \
+    X(CPuct, 921, 0, 10000)            /* x1000 */ \
+    X(CPuctBase, 15554, 1, 1000000) \
+    X(CPuctFactor, 3544, 0, 20000)      /* x1000 */ \
+    X(FpuReduction, 85, 0, 2000)       /* x1000 */ \
+    X(PolicyTemp, 119, 10, 500)         /* x100 */ \
     X(BookTemp, 177, 10, 500)           /* x100 */ \
     X(PolicyBookPlies, 16, 0, 1000)     /* deepest game ply looked up */ \
     X(PolicyBookMix, 50, 0, 100)        /* % weight of a partial book */ \
     X(QSearchPlies, 16, 0, 32) \
-    X(SmartPruning, 277, 0, 1000)       /* x100; 0 disables */ \
-    X(SatisficePct, 55, 5, 100)         /* % of optimum before a settled move may stop; 100 disables */ \
-    X(SatisficeMargin, 13, 0, 300)      /* x1000: value drop below expectation still settled */ \
+    X(SmartPruning, 290, 0, 1000)       /* x100; 0 disables */ \
+    X(SatisficePct, 50, 5, 100)         /* % of optimum before a settled move may stop; 100 disables */ \
+    X(SatisficeMargin, 19, 0, 300)      /* x1000: value drop below expectation still settled */ \
     X(TimeMovesToGo, 6, 2, 100) \
-    X(TimeMaxRatio, 149, 100, 1000)     /* maximum / optimum, x100 */ \
+    X(TimeMaxRatio, 151, 100, 1000)     /* maximum / optimum, x100 */ \
     X(MoveOverhead, 6, 0, 5000)        /* ms; raise it on slow connections */
 
 enum ParamId {

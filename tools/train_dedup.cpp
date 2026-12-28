@@ -184,6 +184,7 @@ int main(int argc, char** argv) {
     const std::string start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
     std::string       first = start, fen = start;  // the game's start, and its current position
     bool              frc   = false, skip = false;
+    size_t            from = 0;  // of this game, the first position its result is learned for
     std::vector<Move> played;  // this game's moves, observed with its result at the end
     u16               white = 518;  // the game's start position number (white's back rank)
     game->set(start, false);
@@ -198,7 +199,7 @@ int main(int argc, char** argv) {
             frc   = number != 518;
             skip  = standardOnly && frc;
             first = frc ? Train::chess960_fen(number) : start;
-            game->set(first, frc), fen = first, played.clear();
+            game->set(first, frc), fen = first, played.clear(), from = 0;
             white = number;
         }
         else if (tag == 0xFFF5)  // double Chess960: black's back rank
@@ -222,6 +223,12 @@ int main(int argc, char** argv) {
             game->do_move(Move(m));
             fen = game->fen();
         }
+        else if (tag == 0xFFF7)  // the last move was a random blunder: the result is no word on what came before
+        {
+            u16 zero;
+            if (!read(&zero, 2)) break;
+            from = played.size();
+        }
         else if (tag == 0xFFF4)  // root visits: for the policy, not here
         {
             u16 n;
@@ -237,9 +244,11 @@ int main(int argc, char** argv) {
             if (skip) continue;
             const int white = int(r) - 1;
             line->set(first, frc);
-            for (Move m : played)
+            for (size_t i = 0; i < played.size(); ++i)
             {
-                run.push_back(observe(*line, line->side_to_move() == WHITE ? white : -white));
+                const Move m = played[i];
+                if (i >= from)
+                    run.push_back(observe(*line, line->side_to_move() == WHITE ? white : -white));
                 line->do_move(m);
             }
             run.push_back(observe(*line, line->side_to_move() == WHITE ? white : -white));

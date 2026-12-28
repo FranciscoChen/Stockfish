@@ -14,6 +14,8 @@
 //                                        (absent when the move was forced)
 //   0xFFF2 move                          the move played in the game
 //   0xFFF3 result                        the game's end
+//   0xFFF7 0                             the last move was random and a blunder: the game's result says
+//                                        nothing about the positions before it
 //   0xFFF6 pieces                        instead of 0xFFF3: handed over unfinished (option stop), for an
 //                                        engine with the option finish, whose stream has the whole game
 // A game's records are written together; a reader replays the game from its moves.
@@ -43,6 +45,8 @@
 namespace Stockfish {
 
 namespace {
+
+constexpr float Blunder = 0.1f;  // in win - loss, Lc0's threshold
 
 // The game's result for the side to move if it is decided (-1 lost, 0 drawn,
 // 1 won), else 2: by the rules, or exactly by Syzygy (WDL, and DTZ for the
@@ -132,6 +136,8 @@ std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937
     for (size_t i = 2; handed && i < out.size(); i += 2 + (out[i] == 0xFFF4 ? 2 * size_t(out[i + 1]) : 0))
         ply += out[i] == 0xFFF2;
     Position& pos = engine.position();
+    float     promised = 2;  // after a random move: the best move's value before it, for the side that made it; 2: none
+    Color     mover    = WHITE;  // who made it: a forced reply is not searched, so the next search can be either side's
     int       result;  // for the side to move at the end
     for (;;)
     {
@@ -154,12 +160,33 @@ std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937
             u64 sum = 0;
             for (const auto& m : r.moves)
                 sum += m.visits;
+            Engine::RootMove best{};
+            for (const auto& m : r.moves)
+                if (m.move == move)
+                    best = m;
+            // The random move was a blunder after all, says the search of the position it led to: the result is no
+            // word on the positions before it (Lc0's deblunder).
+            if (promised < 2 && (pos.side_to_move() == mover ? best.q : -best.q) < promised - Blunder)
+                out.insert(out.end(), {0xFFF7, 0});
+            promised = 2;
             if (ply < config.sample)  // or every game would open alike: a deep search has one favourite
             {
-                u64 pick = std::uniform_int_distribution<u64>(0, sum - 1)(rng);
+                // As Lc0, not a move clearly worse than the best nor one hardly searched, whose value says little.
+                const auto fair = [&](const Engine::RootMove& m) {
+                    return m.visits && m.visits * 10 >= best.visits && m.q >= best.q - Blunder;
+                };
+                u64 fairSum = 0;
                 for (const auto& m : r.moves)
-                    if (pick < m.visits) { move = m.move; break; }
-                    else pick -= m.visits;
+                    fairSum += fair(m) ? m.visits : 0;
+                u64 pick = fairSum ? std::uniform_int_distribution<u64>(0, fairSum - 1)(rng) : 0;
+                for (const auto& m : r.moves)
+                    if (fairSum && fair(m))
+                    {
+                        if (pick < m.visits) { move = m.move; break; }
+                        pick -= m.visits;
+                    }
+                if (move != best.move)
+                    promised = best.q, mover = pos.side_to_move();
             }
             out.insert(out.end(), {0xFFF4, u16(r.moves.size())});
             for (const auto& m : r.moves)

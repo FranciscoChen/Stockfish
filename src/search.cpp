@@ -951,7 +951,10 @@ Move Engine::search(u64 visits, Report& report) {
     Node& root  = tree.root();
     Edge* edges = tree.edges(root);
     for (int i = 0; root.state == EXPANDED && i < root.numEdges; ++i)
-        report.moves.push_back({edges[i].move, edges[i].child ? tree.node(edges[i].child).n.load() : 0});
+    {
+        const Node* c = edges[i].child ? &tree.node(edges[i].child) : nullptr;
+        report.moves.push_back({edges[i].move, c ? c->n.load() : 0, c && c->n.load() ? c->q() : -1.0f});
+    }
     return best_move(root);
 }
 

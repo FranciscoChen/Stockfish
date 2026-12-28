@@ -58,8 +58,9 @@ class Engine {
     // Training mode (selfplay.cpp): searches the position, printing nothing, until
     // its root has `visits`, and returns the move `go` would answer.
     struct RootMove {
-        Move move;
-        u32  visits;
+        Move  move;
+        u32   visits;
+        float q;  // mean win - loss for the side to move, -1 unvisited
     };
     struct Report {
         std::vector<RootMove> moves;

@@ -96,6 +96,6 @@ int main(int argc, char** argv) {
             if (ms - last >= 1000)
                 write(game, argv[1], last = ms);
         }
-        else
+        else if (tag != 0xFFF7)
             return 4;
 }

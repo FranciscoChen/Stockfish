@@ -135,7 +135,7 @@ void serve(int fd) {
     {
         game.push_back(tag);
         bool ok;
-        if (tag == 0xFFF0 || tag == 0xFFF2 || tag == 0xFFF3 || tag == 0xFFF5 || tag == 0xFFF6)
+        if (tag == 0xFFF0 || tag == 0xFFF2 || tag == 0xFFF3 || tag == 0xFFF5 || tag == 0xFFF6 || tag == 0xFFF7)
             ok = take(1);
         else if (tag == 0xFFF4)
             ok = take(1) && game.back() <= 256 && take(2 * size_t(game.back()));
