@@ -10,10 +10,10 @@
 
 #include "astra/board.h"
 
-constexpr std::size_t AstraValueSize = 1110112;
+constexpr std::size_t AstraValueSize = 1159264;
 extern "C" const unsigned char AstraValueBytes[AstraValueSize + 1];
 asm(".pushsection .rodata\n.balign 64\n.global AstraValueBytes\nAstraValueBytes:\n"
-    ".incbin \"astra/value.bin\"\n.byte 0\n.popsection\n");
+    ".incbin \"astra/value.bin\"\n.if (. - AstraValueBytes) != 1159264\n.error \"wrong Astra value size\"\n.endif\n.byte 0\n.popsection\n");
 
 namespace Stockfish {
 namespace {
@@ -28,6 +28,7 @@ const trial::ValueWeights& weights() {
         auto  take = [&](void* to, std::size_t k) { std::memcpy(to, p, k), p += k; };
         take(n->piece, sizeof n->piece), take(n->opponent, sizeof n->opponent);
         take(n->pair, offsetof(trial::ValueWeights, site) + sizeof n->site - offsetof(trial::ValueWeights, pair));
+        take(n->source, sizeof n->source);
         for (auto& s : n->stage)
         {
             take(s.first.weight, sizeof s.first.weight), take(s.first.bias, sizeof s.first.bias);
