@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "history.h"
+#include "astra_eval.h"
 #include "misc.h"
 #include "nnue/nnue_accumulator.h"
 #include "numa.h"
@@ -378,6 +379,7 @@ class Worker {
     // Used by NNUE
     Eval::NNUE::AccumulatorStack  accumulatorStack;
     Eval::NNUE::AccumulatorCaches refreshTable;
+    AstraEval                     astraEval;
 
     friend class Stockfish::ThreadPool;
     friend class SearchManager;

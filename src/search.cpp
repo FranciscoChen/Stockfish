@@ -327,6 +327,7 @@ void Search::Worker::ensure_network_replicated() {
 void Search::Worker::start_searching() {
 
     accumulatorStack.reset();
+    astraEval.reset();
 
     // Non-main threads go directly to iterative_deepening()
     if (!is_mainthread())
@@ -779,6 +780,7 @@ void Search::Worker::do_move(
     ++nodes;
 
     Dirties& dirties = accumulatorStack.push(pos);
+    astraEval.push();
     pos.do_move(move, givesCheck, dirties, &sharedHistory);
 
     ss.currentMove                   = move;
@@ -796,6 +798,7 @@ void Search::Worker::do_null_move(Position& pos, Stack* const ss) {
 void Search::Worker::undo_move(Position& pos, const Move move) {
     pos.undo_move(move);
     accumulatorStack.pop();
+    astraEval.pop();
 }
 
 void Search::Worker::undo_null_move(Position& pos) { pos.undo_null_move(); }
@@ -1958,7 +1961,7 @@ TimePoint Search::Worker::elapsed() const {
 // Evaluate the current position of the game tree, from the point of view of
 // the side to move.
 Value Search::Worker::evaluate(const Position& pos) {
-    return Eval::evaluate(network[numaAccessToken], pos, accumulatorStack, refreshTable);
+    return astraEval.evaluate(pos);
 }
 
 namespace {
