@@ -18,6 +18,7 @@ struct SelfPlayConfig {
     int         noise  = 0;    // % of the root's priors that is Dirichlet noise (AlphaZero: 25)
     int         alpha  = 30;   // its concentration, x100 (AlphaZero, chess: 30)
     int         sample = 0;    // the first moves of a game (both sides counted) chosen in proportion to their visits (AlphaZero: 30)
+    bool        zero   = false; // AlphaZero's move: `sims` simulations after the root's own, those kept from the last tree included, chosen among all visited moves
     u64         games  = 0;    // 0: forever
     u64         seed   = 1;
     int         men    = 7;    // the tables end a game at this many pieces; above it they only serve the search

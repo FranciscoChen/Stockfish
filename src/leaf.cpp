@@ -19,28 +19,14 @@ namespace Stockfish {
 namespace {
 using NetsPtr = std::shared_ptr<const Nets>;
 
-// A file: the value network as its trainer writes it (every table, then for each
-// of the 8 sets its layers, output weights and bias), then the policy's tables.
+// A file: the value network, then the policy (astra/file.h).
 NetsPtr decode(const unsigned char* p, usize size) {
-    auto       n    = std::make_shared<Nets>();
-    const auto take = [&](void* to, usize k) {
-        const bool ok = size >= k;
-        if (ok)
-            std::memcpy(to, p, k), p += k, size -= k;
-        return ok;
-    };
-    auto& v  = n->value;
-    bool  ok = take(v.piece, sizeof v.piece) && take(v.opponent, sizeof v.opponent)
-           && take(v.pair, offsetof(trial::ValueWeights, site) + sizeof v.site - offsetof(trial::ValueWeights, pair));
-    for (auto& s : v.stage)
-    {
-        ok = ok && take(s.first.weight, sizeof s.first.weight) && take(s.first.bias, sizeof s.first.bias);
-        for (auto& d : s.deep)
-            ok = ok && take(d.weight, sizeof d.weight) && take(d.bias, sizeof d.bias);
-        ok = ok && take(s.out, sizeof s.out) && take(&s.bias, 4);
-    }
-    ok = ok && take(&n->policy, sizeof n->policy) && !size;
-    return ok ? n : nullptr;
+    auto n = std::make_shared<Nets>();
+    if (size != usize(pivot::NetBytes) && size != usize(pivot::OldBytes))
+        return nullptr;
+    pivot::transfer(n->value, n->policy, [&](void* to, usize k) { return std::memcpy(to, p, k), p += k, true; }, size == usize(pivot::NetBytes));
+    n->value.expand();
+    return n;
 }
 
 const NetsPtr& embedded() {
@@ -71,7 +57,7 @@ bool load_nets(const std::string& file) {
         n = embedded();
     else if (FILE* f = std::fopen(file.c_str(), "rb"))
     {
-        std::vector<unsigned char> bytes(sizeof(Nets) + 1);
+        std::vector<unsigned char> bytes(pivot::NetBytes + 1);
         bytes.resize(std::fread(bytes.data(), 1, bytes.size(), f));
         std::fclose(f);
         n = decode(bytes.data(), bytes.size());
@@ -83,23 +69,12 @@ bool load_nets(const std::string& file) {
 
 NetsPtr nets() { return std::atomic_load(&selected()); }
 
-Leaf::Leaf() :
-    states(MAX_PLY + 2),
-    ready(MAX_PLY + 2),
-    seen(Seens) {}
-
-// The armies are brought up to date in one step from the deepest ready ply
-// above, however many moves lie between.
+// The sums depend only on where the pieces stand, so they are brought up to
+// date in one step from the last position valued, wherever it was.
 int Leaf::think(const Position& pos) {
-    if (!ready[depth])
-    {
-        int j = depth - 1;
-        while (j >= 0 && !ready[j])
-            --j;
-        weights->value.advance(states[depth], j < 0 ? nullptr : &states[j], pos);
-        ready[depth] = 1;
-    }
-    return weights->value.evaluate(states[depth], pos, context);
+    weights->value.advance(state, ready ? &state : nullptr, pos);
+    ready = true;
+    return weights->value.evaluate(state, pos, context);
 }
 
 WDL Leaf::value(const Position& pos) {
@@ -115,8 +90,7 @@ WDL Leaf::value(const Position& pos) {
 }
 
 void Leaf::policy(const Position& pos, const Move* moves, int n, int* out) {
-    think(pos);
-    weights->policy.logits(pos, context, moves, n, out);
+    weights->policy.alone(pos, context, moves, n, out);
 }
 
 WDL Leaf::evaluate(Position& pos, int ply) {

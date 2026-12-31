@@ -30,12 +30,12 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <sstream>
 #include <string_view>
 #include <filesystem>
 #include <sys/stat.h>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -72,6 +72,10 @@ void init(const std::string&) {}
 WDLScore probe_wdl(Position&, ProbeState* result) {
     *result = FAIL;
     return WDLDraw;
+}
+
+WDLScore probe_wdl(Position& pos, ProbeState* result, const Move*, int) {
+    return probe_wdl(pos, result);
 }
 
 int probe_dtz(Position&, ProbeState* result) {
@@ -216,7 +220,10 @@ struct LR {
 
 static_assert(sizeof(LR) == 3, "LR tree entry must be 3 bytes");
 
-constexpr usize SymCount = 4096;
+constexpr usize SymCount   = 4096;
+constexpr int   PrefixBits = 9;
+constexpr u64   HashFactor = 11400714819323198485ULL;
+static_assert(PrefixBits * 256 < 4096);
 
 bool fits(const u8* p, u64 count, u64 stride, const u8* end) {
 
@@ -371,7 +378,6 @@ struct PairsData {
     usize sizeofBlock;         // Block size in bytes
     usize span;                // About every span values there is a SparseIndex[] entry
     Sym*  lowestSym;           // lowestSym[l] is the symbol of length l with the lowest value
-    LR*   btree;               // btree[sym] stores the left and right symbols that expand sym
     u16*  blockLength;         // Number of stored positions (minus one) for each block: 1..65536
     u32   blockLengthSize;     // Size of blockLength[] table: padded so it's bigger than blocksNum
     SparseEntry* sparseIndex;  // Partial indices into blockLength[]
@@ -385,7 +391,18 @@ struct PairsData {
     u64 groupIdx[TBPIECES + 1];        // Start index used for the encoding of the group's pieces
     int groupLen[TBPIECES + 1];        // Number of pieces in a given group: KRKN -> (3, 1)
     u16 map_idx[4];  // WDLWin, WDLLoss, WDLCursedWin, WDLBlessedLoss (used in DTZ)
-    std::vector<LR> btreeBuf;
+    std::vector<LR>  btree;  // Expanded pairs, with constant subtrees folded into leaves
+    std::vector<u16> skip;
+
+    Sym decode(u64 bits, int& len, int i = 0) const {
+        while (bits < base64[i])
+            ++i;
+        len = i + minSymLen;
+        // Codes of a given length are consecutive, beginning at base64[i].
+        const Sym sym = Sym(((bits - base64[i]) >> (64 - len))
+                            + number<Sym, LittleEndian>(&lowestSym[i])) & (SymCount - 1);
+        return sym < btree.size() ? sym : Sym(btree.size() - 1);
+    }
 };
 
 // struct TBTable contains indexing information to access the corresponding TBFile.
@@ -415,7 +432,7 @@ struct TBTable {
     TBTable() :
         ready(false),
         baseAddress(nullptr) {}
-    explicit TBTable(const std::string& code);
+    explicit TBTable(std::initializer_list<PieceType> pieces);
     explicit TBTable(const TBTable<WDL>& wdl);
 
     ~TBTable() {
@@ -425,48 +442,36 @@ struct TBTable {
 };
 
 template<>
-TBTable<WDL>::TBTable(const std::string& code) :
+TBTable<WDL>::TBTable(std::initializer_list<PieceType> pieces) :
     TBTable() {
 
-    std::unique_ptr<Position> pos = std::make_unique<Position>();
+    // The second king starts Black's material. Compute both keys just as
+    // Position::compute_material_key does, without constructing positions.
+    int   counts[PIECE_NB]{};
+    Color c = WHITE;
+    key = key2 = 0;
+    for (PieceType pt : pieces)
+    {
+        if (pt == KING && counts[W_KING])
+            c = BLACK;
+        const Piece pc = make_piece(c, pt);
+        const int   n  = counts[pc]++;
+        key  ^= Zobrist::material(pc, n);
+        key2 ^= Zobrist::material(~pc, n);
+    }
 
-    auto err = pos->set(code, WHITE);
-    // IMPORTANT: We cannot assert here because it WILL produce validation errors
-    // on some TB7 and higher positions due to the black king being attacked
-    // while white is to move. This is not fixable without significant changes.
-    // As using pos.set here is already a very hacky way to achieve the desired
-    // result here so we leave it for now. The validation checks that fail are
-    // done after the position is fully set up, so it's fine for now.
-    // assert(!err.has_value());
-    (void) err;
-    key        = pos->material_key();
-    pieceCount = pos->count<ALL_PIECES>();
-    hasPawns   = pos->pieces(PAWN);
-
+    pieceCount      = int(pieces.size());
     hasUniquePieces = false;
-    for (Color c : {WHITE, BLACK})
-        for (PieceType pt = PAWN; pt < KING; ++pt)
-            if (popcount(pos->pieces(c, pt)) == 1)
-                hasUniquePieces = true;
+    for (PieceType pt = PAWN; pt < KING; ++pt)
+        if (counts[make_piece(WHITE, pt)] == 1 || counts[make_piece(BLACK, pt)] == 1)
+            hasUniquePieces = true;
 
-    // Set the leading color. In case both sides have pawns the leading color
-    // is the side with fewer pawns because this leads to better compression.
-    bool c = !pos->count<PAWN>(BLACK)
-          || (pos->count<PAWN>(WHITE) && pos->count<PAWN>(BLACK) >= pos->count<PAWN>(WHITE));
-
-    pawnCount[0] = pos->count<PAWN>(c ? WHITE : BLACK);
-    pawnCount[1] = pos->count<PAWN>(c ? BLACK : WHITE);
-
-    err = pos->set(code, BLACK);
-    // IMPORTANT: We cannot assert here because it WILL produce validation errors
-    // on some TB7 and higher positions due to the black king being attacked
-    // while white is to move. This is not fixable without significant changes.
-    // As using pos.set here is already a very hacky way to achieve the desired
-    // result here so we leave it for now. The validation checks that fail are
-    // done after the position is fully set up, so it's fine for now.
-    // assert(!err.has_value());
-    (void) err;
-    key2 = pos->material_key();
+    // The smaller non-empty pawn group leads.
+    hasPawns     = counts[W_PAWN] || counts[B_PAWN];
+    pawnCount[0] = counts[W_PAWN];
+    pawnCount[1] = counts[B_PAWN];
+    if (!pawnCount[0] || (pawnCount[1] && pawnCount[1] < pawnCount[0]))
+        std::swap(pawnCount[0], pawnCount[1]);
 }
 
 template<>
@@ -605,20 +610,24 @@ class TBTables {
                   << " DTZ tablebase files (up to " << MaxCardinality << "-man)." << sync_endl;
     }
 
-    void add(const std::vector<PieceType>& pieces);
+    void add(std::initializer_list<PieceType> pieces, const std::unordered_set<std::string>& names);
 };
 
 TBTables TBTables;
 
 // If the corresponding file exists two new objects TBTable<WDL> and TBTable<DTZ>
 // are created and added to the lists and hash table. Called at init time.
-void TBTables::add(const std::vector<PieceType>& pieces) {
+void TBTables::add(std::initializer_list<PieceType> pieces, const std::unordered_set<std::string>& names) {
 
     std::string code;
 
     for (PieceType pt : pieces)
         code += PieceToChar[pt];
-    code.insert(code.find('K', 1), "v");
+    const auto split = code.find('K', 1);
+    code.insert(split, "V");
+    if (!names.empty() && !names.count(code))
+        return;
+    code[split] = 'v';
 
     TBFile file_dtz(code + ".rtbz");  // KRK -> KRvK
     if (file_dtz.is_open())
@@ -637,12 +646,40 @@ void TBTables::add(const std::vector<PieceType>& pieces) {
 
     MaxCardinality = std::max(int(pieces.size()), MaxCardinality);
 
-    wdlTable.emplace_back(code);
+    wdlTable.emplace_back(pieces);
     dtzTable.emplace_back(wdlTable.back());
 
     // Insert into the hash keys for both colors: KRvK with KR white and black
     insert(wdlTable.back().key, &wdlTable.back(), &dtzTable.back());
     insert(wdlTable.back().key2, &wdlTable.back(), &dtzTable.back());
+}
+
+// Save symbol boundaries while walking long blocks. Each checkpoint
+// stores the first bit and expanded position after a 32-byte boundary.
+u64 generation;
+struct BlockIndex {
+    struct Point { u16 bit, position; };
+    const u8* block;
+    int count;
+    Point points[31];
+};
+
+BlockIndex* block_index(const u8* block) {
+    constexpr int Log = 8;
+    struct Cache {
+        u64 generation;
+        BlockIndex entries[1 << Log];
+    };
+    static thread_local std::unique_ptr<Cache> cache;
+    if (!cache || cache->generation != generation)
+    {
+        cache = std::make_unique<Cache>();
+        cache->generation = generation;
+    }
+    auto& e = cache->entries[((uintptr_t(block) >> 6) * HashFactor) >> (64 - Log)];
+    if (e.block != block)
+        e.block = block, e.count = 0;
+    return &e;
 }
 
 // TB tables are compressed with canonical Huffman code. The compressed data is divided into
@@ -661,10 +698,6 @@ void TBTables::add(const std::vector<PieceType>& pieces) {
 // will have one table for wtm and one for btm, a TB file with pawns will have tables per
 // file a,b,c,d also, in this case, one set for wtm and one for btm.
 int decompress_pairs(PairsData* d, u64 idx) {
-
-    // Special case where all table positions store the same value
-    if (d->flags & TBFlag::SingleValue)
-        return d->minSymLen;
 
     // First we need to locate the right block that stores the value at index "idx".
     // Because each block n stores blockLength[n] + 1 values, the index i of the block
@@ -710,63 +743,61 @@ int decompress_pairs(PairsData* d, u64 idx) {
     while (offset > d->blockLength[block] && block + 1 < d->blockLengthSize)
         offset -= d->blockLength[block++] + 1;
 
-    // Finally, we find the start address of our block of canonical Huffman symbols
-    u32* ptr = (u32*) (d->data + (u64(block) * d->sizeofBlock));
+    // Resume at the last known symbol boundary at or before the target.
+    u8*         start  = d->data + (u64(block) * d->sizeofBlock);
+    BlockIndex* index  = d->sizeofBlock >= 128 ? block_index(start) : nullptr;
+    const int   target = offset;
+    int         bit    = 0;
+    if (index && index->count)
+    {
+        int n = index->count;
+        while (n && index->points[n - 1].position > offset)
+            --n;
+        if (n)
+        {
+            bit = index->points[n - 1].bit;
+            offset -= index->points[n - 1].position;
+        }
+    }
 
-    // Read the first 64 bits in our block, this is a (truncated) sequence of
-    // unknown number of symbols of unknown length but we know the first one
-    // is at the beginning of this 64-bit sequence.
-    u64 buf64 = (u8*) (ptr + 2) <= d->dataEnd ? number<u64, BigEndian>(ptr) : 0;
-    ptr += 2;
-    int buf64Size = 64;
+    u8* ptr = start + (bit / 32) * 4;
+    u64 buf64 = ptr + 8 <= d->dataEnd ? number<u64, BigEndian>(ptr) << (bit % 32) : 0;
+    ptr += 8;
+    int buf64Size = 64 - bit % 32;
     Sym sym;
 
     while (true)
     {
-        int len = 0;  // This is the symbol length - d->min_sym_len
-
-        // Now get the symbol length. For any symbol s64 of length l right-padded
-        // to 64 bits we know that d->base64[l-1] >= s64 >= d->base64[l] so we
-        // can find the symbol length iterating through base64[].
-        while (buf64 < d->base64[len])
-            ++len;
-
-        // All the symbols of a given length are consecutive integers (numerical
-        // sequence property), so we can compute the offset of our symbol of
-        // length len, stored at the beginning of buf64.
-        sym = Sym((buf64 - d->base64[len]) >> (64 - len - d->minSymLen));
-
-        // Now add the value of the lowest symbol of length len to get our symbol
-        sym += number<Sym, LittleEndian>(&d->lowestSym[len]);
-
-        static_assert((SymCount & (SymCount - 1)) == 0);
-        sym &= SymCount - 1;
-
-        // If our offset is within the number of values represented by symbol sym,
-        // we are done.
-        if (offset < d->symlen[sym] + 1)
-            break;
-
-        // ...otherwise update the offset and continue to iterate
-        offset -= d->symlen[sym] + 1;
-        len += d->minSymLen;  // Get the real length
+        // A prefix can span several short codes. Skip them together
+        // unless the wanted value lies inside, or the first code is long.
+        const u16 step = d->skip[buf64 >> (64 - PrefixBits)];
+        int len = step & 15;
+        if (len && offset >= (step >> 4))
+            offset -= step >> 4;
+        else
+        {
+            sym = d->decode(buf64, len, len ? 0 : step >> 4);
+            if (offset <= d->symlen[sym])
+                break;
+            offset -= d->symlen[sym] + 1;
+        }
         buf64 <<= len;        // Consume the just processed symbol
         buf64Size -= len;
 
         if (buf64Size <= 32)
         {  // Refill the buffer
+            if (index && index->count < 31 && ptr - start >= 32 * (index->count + 1) + 4)
+                index->points[index->count++] = {u16((ptr - start) * 8 - buf64Size), u16(target - offset)};
             buf64Size += 32;
-            if ((u8*) (ptr + 1) <= d->dataEnd)
+            if (ptr + 4 <= d->dataEnd)
                 buf64 |= u64(number<u32, BigEndian>(ptr)) << (64 - buf64Size);
-            ++ptr;
+            ptr += 4;
         }
     }
 
-    // Now we have our symbol that expands into d->symlen[sym] + 1 symbols.
-    // We binary-search for our value recursively expanding into the left and
-    // right child symbols until we reach a leaf node where symlen[sym] + 1 == 1
-    // that will store the value we need.
-    while (d->symlen[sym])
+    // Descend to the leaf containing this offset. A folded leaf may
+    // stand for a whole run of identical values.
+    while (d->btree[sym].get<LR::Right>() != 0xFFF)
     {
         Sym left = d->btree[sym].get<LR::Left>();
 
@@ -843,11 +874,10 @@ template<typename T, typename Ret = typename T::Ret>
 Ret do_probe_table(const Position& pos, T* entry, WDLScore wdl, ProbeState* result) {
 
     Square     squares[TBPIECES];
-    Piece      pieces[TBPIECES];
     u64        idx;
     int        next = 0, size = 0, leadPawnsCnt = 0;
     PairsData* d;
-    Bitboard   b, leadPawns = 0;
+    Bitboard   b;
     File       tbFile = FILE_A;
 
     // A given TB entry like KRK has associated two material keys: KRvk and Kvkr.
@@ -878,7 +908,7 @@ Ret do_probe_table(const Position& pos, T* entry, WDLScore wdl, ProbeState* resu
 
         assert(type_of(pc) == PAWN);
 
-        leadPawns = b = pos.pieces(color_of(pc), PAWN);
+        b = pos.pieces(color_of(pc), PAWN);
         do
             squares[size++] = pop_lsb(b) ^ flipSquares;
         while (b);
@@ -896,30 +926,20 @@ Ret do_probe_table(const Position& pos, T* entry, WDLScore wdl, ProbeState* resu
     if (!check_dtz_stm(entry, stm, tbFile))
         return *result = CHANGE_STM, Ret();
 
-    // Now we are ready to get all the position pieces (but the lead pawns) and
-    // directly map them to the correct color and square.
-    b = pos.pieces() ^ leadPawns;
-    do
-    {
-        Square s       = pop_lsb(b);
-        squares[size]  = s ^ flipSquares;
-        pieces[size++] = Piece(pos.piece_on(s) ^ flipColor);
-    } while (b);
-
-    assert(size >= 2);
-
     d = entry->get(stm, tbFile);
+    if (d->flags & TBFlag::SingleValue)
+        return map_score(entry, tbFile, d->minSymLen, wdl);
 
-    // Then we reorder the pieces to have the same sequence as the one stored
-    // in pieces[i]: the sequence that ensures the best compression.
-    for (int i = leadPawnsCnt; i < size - 1; ++i)
-        for (int j = i + 1; j < size; ++j)
-            if (d->pieces[i] == pieces[j])
-            {
-                std::swap(pieces[i], pieces[j]);
-                std::swap(squares[i], squares[j]);
-                break;
-            }
+    // Fetch squares directly in table order. Equal pieces are contiguous
+    // and will be sorted within their group after mirroring.
+    while (size < entry->pieceCount)
+    {
+        Piece pc = Piece(d->pieces[size] ^ flipColor);
+        b = pos.pieces(color_of(pc), type_of(pc));
+        do
+            squares[size++] = pop_lsb(b) ^ flipSquares;
+        while (b);
+    }
 
     // Now we map again the squares so that the square of the lead piece is in
     // the triangle A1-D1-D4.
@@ -936,7 +956,9 @@ Ret do_probe_table(const Position& pos, T* entry, WDLScore wdl, ProbeState* resu
     {
         idx = LeadPawnIdx[leadPawnsCnt][squares[0]];
 
-        std::stable_sort(squares + 1, squares + leadPawnsCnt, pawns_comp);
+        for (int i = 2; i < leadPawnsCnt; ++i)
+            for (int j = i; j > 1 && pawns_comp(squares[j], squares[j - 1]); --j)
+                std::swap(squares[j], squares[j - 1]);
 
         for (int i = 1; i < leadPawnsCnt; ++i)
             idx += Binomial[i][MapPawns[squares[i]]];
@@ -1040,7 +1062,9 @@ encode_remaining:
 
     while (d->groupLen[++next])
     {
-        std::stable_sort(groupSq, groupSq + d->groupLen[next]);
+        for (int i = 1; i < d->groupLen[next]; ++i)
+            for (int j = i; j > 0 && groupSq[j] < groupSq[j - 1]; --j)
+                std::swap(groupSq[j], groupSq[j - 1]);
         u64 n = 0;
 
         // Map down a square if "comes later" than a square in the previous
@@ -1135,7 +1159,7 @@ enum SymColour : u8 {
     Black
 };
 
-u8 set_symlen(PairsData* d, Sym s, std::vector<u8>& colour, bool& cyclic) {
+u8 set_symlen(PairsData* d, Sym s, std::vector<u8>& colour, bool& invalid) {
 
     colour[s] = Grey;
     Sym sr    = d->btree[s].get<LR::Right>();
@@ -1148,18 +1172,25 @@ u8 set_symlen(PairsData* d, Sym s, std::vector<u8>& colour, bool& cyclic) {
 
     Sym sl = d->btree[s].get<LR::Left>();
 
-    if (colour[sl] == Grey || colour[sr] == Grey)
+    if (sl >= colour.size() || sr >= colour.size() || colour[sl] == Grey || colour[sr] == Grey)
     {
-        cyclic    = true;
+        invalid    = true;
         colour[s] = Black;
         return 0;
     }
 
     if (colour[sl] == White)
-        d->symlen[sl] = set_symlen(d, sl, colour, cyclic);
+        d->symlen[sl] = set_symlen(d, sl, colour, invalid);
 
     if (colour[sr] == White)
-        d->symlen[sr] = set_symlen(d, sr, colour, cyclic);
+        d->symlen[sr] = set_symlen(d, sr, colour, invalid);
+
+    // A run of a single value can be read like a leaf. Keep its full
+    // length for callers that skip it, or use it as the left subtree.
+    if (d->btree[sl].get<LR::Right>() == 0xFFF
+        && d->btree[sr].get<LR::Right>() == 0xFFF
+        && d->btree[sl].get<LR::Left>() == d->btree[sr].get<LR::Left>())
+        d->btree[s] = d->btree[sl];
 
     colour[s] = Black;
     return d->symlen[sl] + d->symlen[sr] + 1;
@@ -1254,25 +1285,55 @@ u8* set_sizes(PairsData* d, u8* data, const u8* end) {
     if (symlenSize > SymCount || !fits(data, symlenSize, sizeof(LR), end))
         return nullptr;
 
-    d->btreeBuf.assign(SymCount, LR{{0x00, 0xF0, 0xFF}});
-    std::memcpy(d->btreeBuf.data(), data, symlenSize * sizeof(LR));
-    d->btree = d->btreeBuf.data();
+    // Keep a single padding leaf for unused codes instead of reserving
+    // all 4096 possible symbols in every table.
+    d->btree.resize(symlenSize + 1);
+    std::memcpy(d->btree.data(), data, symlenSize * sizeof(LR));
+    d->btree.back() = LR{{0x00, 0xF0, 0xFF}};
 
     // The compression scheme used is "Recursive Pairing", that replaces the most
     // frequent adjacent pair of symbols in the source message by a new symbol,
     // reevaluating the frequencies of all of the symbol pairs with respect to
     // the extended alphabet, and then repeating the process.
     // See https://web.archive.org/web/20201106232444/http://www.larsson.dogma.net/dcc99.pdf
-    d->symlen.assign(SymCount, 0);
-    std::vector<u8> colour(SymCount, White);
-    bool            cyclic = false;
+    d->symlen.assign(d->btree.size(), 0);
+    std::vector<u8> colour(d->btree.size(), White);
+    bool            invalid = false;
 
     for (Sym sym = 0; sym < symlenSize; ++sym)
         if (colour[sym] == White)
-            d->symlen[sym] = set_symlen(d, sym, colour, cyclic);
+            d->symlen[sym] = set_symlen(d, sym, colour, invalid);
 
-    if (cyclic)
+    if (invalid)
         return nullptr;
+
+    // Low nibble = bits to skip, upper 12 bits = expanded positions.
+    // If no complete code fits, store a lower bound on the code length
+    // instead. The largest suffix gives the shortest possible code.
+    d->skip.resize(1 << PrefixBits);
+    for (unsigned i = 0; i < d->skip.size(); ++i)
+    {
+        u64 bits = u64(i) << (64 - PrefixBits);
+        int used = 0, count = 0;
+        while (used + d->minSymLen <= PrefixBits)
+        {
+            int len;
+            Sym sym = d->decode(bits, len);
+            if (used + len > PrefixBits)
+                break;
+            bits <<= len;
+            used += len;
+            count += d->symlen[sym] + 1;
+        }
+        if (used)
+            d->skip[i] = u16((count << 4) | used);
+        else
+        {
+            int len;
+            d->decode(bits | (~u64(0) >> PrefixBits), len);
+            d->skip[i] = u16((len - d->minSymLen) << 4);
+        }
+    }
 
     return data + symlenSize * sizeof(LR) + (symlenSize & 1);
 }
@@ -1372,7 +1433,25 @@ bool set(T& e, u8* data, const u8* end) {
                 e.get(i, f)->pieces[k] = Piece(i ? *data >> 4 : *data & 0xF);
 
         for (int i = 0; i < sides; ++i)
-            set_groups(e, e.get(i, f), order[i], f);
+        {
+            // Validate the piece groups once, before using their order to
+            // extract entire bitboards in do_probe_table().
+            d = e.get(i, f);
+            int counts[PIECE_NB]{};
+            Key key = 0;
+            for (int k = 0; k < e.pieceCount; ++k)
+            {
+                Piece pc = d->pieces[k];
+                if (type_of(pc) < PAWN || type_of(pc) > KING
+                    || (counts[pc] && pc != d->pieces[k - 1]))
+                    return false;
+                key ^= Zobrist::material(pc, counts[pc]++);
+            }
+            if (key != e.key || (e.hasPawns && (type_of(d->pieces[0]) != PAWN
+                || d->pieces[0] != e.get(0, FILE_A)->pieces[0])))
+                return false;
+            set_groups(e, d, order[i], f);
+        }
     }
 
     data += uintptr_t(data) & 1;  // Word alignment
@@ -1496,15 +1575,32 @@ Ret probe_table(const Position& pos, ProbeState* result, WDLScore wdl = WDLDraw)
 // where the best move is an ep-move (even if losing). So in all these cases set
 // the state to ZEROING_BEST_MOVE.
 template<bool CheckZeroingMoves>
-WDLScore search(Position& pos, ProbeState* result) {
+WDLScore search(Position& pos, ProbeState* result, const Move* legal = nullptr, int count = 0) {
 
     WDLScore value, bestValue = WDLLoss;
 
-    auto  moveList   = MoveList<ALL>(pos);
-    usize totalCount = moveList.size(), moveCount = 0;
-
-    for (const Move move : moveList)
+    const Color us        = pos.side_to_move();
+    const bool  pawnMoves = CheckZeroingMoves && pos.pieces(us, PAWN);
+    if (!pawnMoves && pos.count<ALL_PIECES>(~us) == 1)
     {
+        *result = OK;
+        return probe_table<WDL>(pos, result);
+    }
+
+    // ALL is EVASIONS in check, otherwise CAPTURES followed by QUIETS.
+    // Keep that order (missing subtables can fail an individual capture).
+    Move moves[MAX_MOVES];
+    const bool capturesOnly = !legal && !pawnMoves && !pos.checkers();
+    if (!legal)
+    {
+        legal = moves;
+        count = int((capturesOnly ? generate<CAPTURES>(pos, moves) : generate<ALL>(pos, moves)) - moves);
+    }
+
+    int moveCount = 0;
+    for (int i = 0; i < count; ++i)
+    {
+        const Move move = legal[i];
         if (!pos.capture(move) && (!CheckZeroingMoves || type_of(pos.moved_piece(move)) != PAWN))
             continue;
 
@@ -1535,7 +1631,10 @@ WDLScore search(Position& pos, ProbeState* result) {
     // the result of probe_wdl_table is wrong. Also in case of only capture
     // moves, for instance here 4K3/4q3/6p1/2k5/6p1/8/8/8 w - - 0 7, we have to
     // return with ZEROING_BEST_MOVE set.
-    bool noMoreMoves = (moveCount && moveCount == totalCount);
+    // CAPTURES includes non-capturing queen promotions. Only ask for
+    // quiet moves when every move seen really was a capture.
+    const bool noMoreMoves = moveCount && moveCount == count
+                          && (!capturesOnly || generate<QUIETS>(pos, moves) == moves);
 
     if (noMoreMoves)
         value = bestValue;
@@ -1554,6 +1653,58 @@ WDLScore search(Position& pos, ProbeState* result) {
     return *result = OK, value;
 }
 
+// Raw probes are independent of history. Keep one atomic word per slot
+// across search threads, leaving rule 50 and repetitions to the caller.
+template<int Bits>
+struct ProbeCache {
+    std::atomic<u64> slots[1 << Bits]{};
+
+    void clear() {
+        for (auto& slot : slots)
+            slot.store(0, std::memory_order_relaxed);
+    }
+
+    template<typename F>
+    auto get(Position& pos, ProbeState* result, F probe) {
+        if (pos.ep_square() != SQ_NONE || pos.can_castle(ANY_CASTLING)
+            || pos.count<ALL_PIECES>() > TBPIECES)
+            return probe();
+
+        static_assert(14 + 10 * (TBPIECES - 2) <= 64 && PIECE_NB <= 16);
+        // One sentinel, one turn bit, two 6-bit king squares and up to
+        // five 10-bit (piece, square) pairs fit exactly in 64 bits.
+        u64 key = (2 + pos.side_to_move()) * 4096 + pos.square<KING>(WHITE) * 64
+                + pos.square<KING>(BLACK);
+        for (Bitboard b = pos.pieces() ^ pos.pieces(KING); b;)
+        {
+            const Square sq = pop_lsb(b);
+            key = (key << 10) | (pos.piece_on(sq) << 6) | unsigned(sq);
+        }
+
+        // An odd multiplier is a permutation modulo 2^64. The slot
+        // selects the high Bits, so we can store ALL remaining key bits
+        // alongside the score and state, without probabilistic hits.
+        key *= HashFactor;
+        auto& slot = slots[key >> (64 - Bits)];
+        const u64 tag = key << Bits;
+        constexpr int mask = (1 << Bits) - 1;
+        constexpr int bias = 1 << (Bits - 3);
+        const u64 word = slot.load(std::memory_order_relaxed);
+        if (word && (word & ~u64(mask)) == tag)
+        {
+            *result = ProbeState(word & 3);
+            return decltype(probe())(int(word & mask) / 4 - bias);
+        }
+
+        const auto score = probe();
+        if ((*result == OK || *result == ZEROING_BEST_MOVE) && score >= -bias && score < bias)
+            slot.store(tag | u64((score + bias) * 4 + *result), std::memory_order_relaxed);
+        return score;
+    }
+};
+
+ProbeCache<9> wdlCache;
+ProbeCache<13> dtzCache;
 }  // namespace
 
 
@@ -1562,6 +1713,9 @@ WDLScore search(Position& pos, ProbeState* result) {
 // safe, nor it needs to be.
 void Tablebases::init(const std::string& paths) {
 
+    ++generation;
+    wdlCache.clear();
+    dtzCache.clear();
     TBTables.clear();
     MaxCardinality = 0;
     TBFile::Paths.clear();
@@ -1678,46 +1832,80 @@ void Tablebases::init(const std::string& paths) {
             LeadPawnsSize[leadPawnsCnt][f] = idx;
         }
 
+    // Filter the material list with a single directory scan per path. Still
+    // open candidates in path order, and fall back to probing every name
+    // on directories that permit lookup but not listing.
+    std::unordered_set<std::string> names;
+    std::error_code ec;
+    for (const auto& path : TBFile::Paths)
+    {
+        for (std::filesystem::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec))
+        {
+            const auto file = it->path().filename().native();
+            if (file.size() < 9 || file.size() > TBPIECES + 6)
+                continue;
+            // Do not exclude case-insensitive filesystems. Only the
+            // subsequent open of the canonical name decides availability.
+            std::string name(file.begin(), file.end());
+            for (char& ch : name)
+                if (ch >= 'a' && ch <= 'z')
+                    ch -= 'a' - 'A';
+            const auto ext = name.substr(name.size() - 5);
+            if (ext == ".RTBW" || ext == ".RTBZ")
+                names.insert(name.substr(0, name.size() - 5));
+        }
+        if (ec)
+        {
+            names.clear();
+            break;
+        }
+    }
+
+    if (names.empty() && !ec)
+        return TBTables.info();
+
+    auto add = [&](std::initializer_list<PieceType> pieces) { TBTables.add(pieces, names); };
+
     // Add entries in TB tables if the corresponding ".rtbw" file exists
     for (PieceType p1 = PAWN; p1 < KING; ++p1)
     {
-        TBTables.add({KING, p1, KING});
+        add({KING, p1, KING});
 
         for (PieceType p2 = PAWN; p2 <= p1; ++p2)
         {
-            TBTables.add({KING, p1, p2, KING});
-            TBTables.add({KING, p1, KING, p2});
+            add({KING, p1, p2, KING});
+            add({KING, p1, KING, p2});
 
             for (PieceType p3 = PAWN; p3 < KING; ++p3)
-                TBTables.add({KING, p1, p2, KING, p3});
+                add({KING, p1, p2, KING, p3});
 
             for (PieceType p3 = PAWN; p3 <= p2; ++p3)
             {
-                TBTables.add({KING, p1, p2, p3, KING});
+                add({KING, p1, p2, p3, KING});
 
                 for (PieceType p4 = PAWN; p4 <= p3; ++p4)
                 {
-                    TBTables.add({KING, p1, p2, p3, p4, KING});
+                    add({KING, p1, p2, p3, p4, KING});
 
                     for (PieceType p5 = PAWN; p5 <= p4; ++p5)
-                        TBTables.add({KING, p1, p2, p3, p4, p5, KING});
+                        add({KING, p1, p2, p3, p4, p5, KING});
 
                     for (PieceType p5 = PAWN; p5 < KING; ++p5)
-                        TBTables.add({KING, p1, p2, p3, p4, KING, p5});
+                        add({KING, p1, p2, p3, p4, KING, p5});
                 }
 
                 for (PieceType p4 = PAWN; p4 < KING; ++p4)
                 {
-                    TBTables.add({KING, p1, p2, p3, KING, p4});
+                    add({KING, p1, p2, p3, KING, p4});
 
                     for (PieceType p5 = PAWN; p5 <= p4; ++p5)
-                        TBTables.add({KING, p1, p2, p3, KING, p4, p5});
+                        add({KING, p1, p2, p3, KING, p4, p5});
                 }
             }
 
             for (PieceType p3 = PAWN; p3 <= p1; ++p3)
                 for (PieceType p4 = PAWN; p4 <= (p1 == p3 ? p2 : p3); ++p4)
-                    TBTables.add({KING, p1, p2, KING, p3, p4});
+                    add({KING, p1, p2, KING, p3, p4});
         }
     }
 
@@ -1734,8 +1922,12 @@ void Tablebases::init(const std::string& paths) {
 //  2 : win
 WDLScore Tablebases::probe_wdl(Position& pos, ProbeState* result) {
 
+    return probe_wdl(pos, result, nullptr, 0);
+}
+
+WDLScore Tablebases::probe_wdl(Position& pos, ProbeState* result, const Move* legal, int count) {
     *result = OK;
-    return search<false>(pos, result);
+    return wdlCache.get(pos, result, [&] { return search<false>(pos, result, legal, count); });
 }
 
 // Probe the DTZ table for a particular position.
@@ -1764,7 +1956,7 @@ WDLScore Tablebases::probe_wdl(Position& pos, ProbeState* result) {
 //
 // In short, if a move is available resulting in dtz + 50-move-counter <= 99,
 // then do not accept moves leading to dtz + 50-move-counter == 100.
-int Tablebases::probe_dtz(Position& pos, ProbeState* result) {
+static int dtz_impl(Position& pos, ProbeState* result) {
 
     *result      = OK;
     WDLScore wdl = search<true>(pos, result);
@@ -1824,6 +2016,10 @@ int Tablebases::probe_dtz(Position& pos, ProbeState* result) {
     return minDTZ == 0xFFFF ? -1 : minDTZ;
 }
 
+
+int Tablebases::probe_dtz(Position& pos, ProbeState* result) {
+    return dtzCache.get(pos, result, [&] { return dtz_impl(pos, result); });
+}
 
 // Use the DTZ tables to rank root moves.
 //

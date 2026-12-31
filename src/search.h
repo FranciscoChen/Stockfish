@@ -46,6 +46,7 @@ class Engine {
     void play(Move m);  // goes on from the position with a legal move
     Position& position() { return game; }
     void      new_game();
+    void      forget() { wait(), treeFen.clear(); }  // the next search starts a new tree; known leaf values stay
 
     // Returns at once; prints bestmove when done. A ponder search runs from
     // the position before the last move (the predicted reply), so the tree
@@ -86,6 +87,7 @@ class Engine {
     void work(Worker& w);
     bool select(Worker& w);
     void evaluate_leaf(Worker& w, float& x, float& d);
+    template<bool Shared>
     void backup(Worker& w, float x, float d);
     void prove_path(Worker& w);
     void report();

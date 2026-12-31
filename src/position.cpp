@@ -874,7 +874,7 @@ bool Position::gives_check(Move m) const {
 // to a StateInfo object. The move is assumed to be legal.
 // If a pointer to the shared histories is passed, their entries for the
 // new position will be prefetched.
-void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* history) {
+void Position::do_move_impl(Move m, bool givesCheck, Dirties* dirties, const SharedHistories* history) {
 
     assert(m.is_ok());
 
@@ -894,12 +894,14 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     ++st->rule50;
     st->repWindow = std::min(st->repWindow + 1, MAX_HIST - 1);
 
-    auto& dpps = dirties.dirtyPawnPairs;
     constexpr DirtyThreats* dts = nullptr;  // no network here reads them
-    auto& dp   = dirties.dirtyPiece;
-
-    dpps.before[WHITE] = pieces(WHITE, PAWN);
-    dpps.before[BLACK] = pieces(BLACK, PAWN);
+    DirtyPiece scratch;
+    auto&      dp = dirties ? dirties->dirtyPiece : scratch;
+    if (dirties)
+    {
+        dirties->dirtyPawnPairs.before[WHITE] = pieces(WHITE, PAWN);
+        dirties->dirtyPawnPairs.before[BLACK] = pieces(BLACK, PAWN);
+    }
 
     Color  us       = sideToMove;
     Color  them     = ~us;
@@ -1122,8 +1124,11 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
 
     assert(pos_is_ok());
 
-    dpps.after[WHITE] = pieces(WHITE, PAWN);
-    dpps.after[BLACK] = pieces(BLACK, PAWN);
+    if (dirties)
+    {
+        dirties->dirtyPawnPairs.after[WHITE] = pieces(WHITE, PAWN);
+        dirties->dirtyPawnPairs.after[BLACK] = pieces(BLACK, PAWN);
+    }
 
     assert(dp.pc != NO_PIECE);
     assert(!(bool(captured) || m.type_of() == CASTLING) ^ (dp.remove_sq != SQ_NONE));

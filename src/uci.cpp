@@ -265,6 +265,7 @@ bool Uci::command(const std::string& line) {
             else if (key == "men") is >> config.men;
             else if (key == "sample") is >> config.sample;
             else if (key == "stop") is >> config.stop;
+            else if (key == "zero") is >> config.zero;
             else if (key == "finish") is >> config.finish;
             else if (key == "noise") is >> config.noise;
             else if (key == "alpha") is >> config.alpha;

@@ -39,7 +39,7 @@ struct Edge {
 
 struct Node {
     std::atomic<u32>    n;         // completed visits
-    std::atomic<u32>    inFlight;  // visits in progress
+    std::atomic<u32>    started;   // completed + in-flight visits for PUCT
     std::atomic<double> wl;        // mean of win - loss
     std::atomic<float>  d;         // mean draw probability
     u32                 edges;     // first edge of this node's block
@@ -53,7 +53,7 @@ struct Node {
 
     void init() {
         n.store(0, std::memory_order_relaxed);
-        inFlight.store(0, std::memory_order_relaxed);
+        started.store(0, std::memory_order_relaxed);
         wl.store(0, std::memory_order_relaxed);
         d.store(0, std::memory_order_relaxed);
         edges = numEdges = 0;

@@ -3,6 +3,7 @@
 #ifndef ROOTMOVE_H_INCLUDED
 #define ROOTMOVE_H_INCLUDED
 
+#include <array>
 #include <vector>
 
 #include "types.h"
@@ -14,9 +15,9 @@ struct RootMove {
         pv{m} {}
     bool operator==(const Move& m) const { return pv[0] == m; }
 
-    std::vector<Move> pv;
-    int               tbRank  = 0;
-    Value             tbScore = VALUE_ZERO;
+    std::array<Move, 1> pv;  // Ranking needs only the root move.
+    int                 tbRank  = 0;
+    Value               tbScore = VALUE_ZERO;
 };
 
 using RootMoves = std::vector<RootMove>;

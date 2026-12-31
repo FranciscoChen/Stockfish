@@ -187,7 +187,9 @@ void Tree::compact(u32 minVisits) {
             Node& from = node(i);
             Node& to   = *new (&arena[4 * usize(map[i])]) Node;
             to.init();
-            to.n.store(from.n.load());
+            const u32 visits = from.n.load();
+            to.n.store(visits);
+            to.started.store(visits);
             to.wl.store(from.wl.load());
             to.d.store(from.d.load());
             to.edges    = from.edges;
@@ -198,8 +200,6 @@ void Tree::compact(u32 minVisits) {
             to.pathDependent.store(from.pathDependent.load());
             to.qsearchBest = from.qsearchBest;
         }
-        else if (map[i])
-            node(i).inFlight = 0, node(i).lock = false;
 
     rootIndex = baseIndex = 1;
     tops                  = u64(bottom) << 32 | kept;

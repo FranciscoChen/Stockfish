@@ -145,6 +145,11 @@ std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937
         const int n = int(generate<ALL>(pos, list) - list);
         if ((result = terminal(pos, n, config.men)) != 2)
             break;
+        if (config.zero && ply >= 512)  // AlphaZero's longest chess game: drawn
+        {
+            result = 0;
+            break;
+        }
         if (popcount(pos.pieces()) <= config.stop)
         {
             out.insert(out.end(), {0xFFF6, u16(popcount(pos.pieces()))});
@@ -154,7 +159,7 @@ std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937
         if (n > 1)
         {
             Engine::Report r;
-            move = engine.search(u64(std::max(2, config.sims)), r);
+            move = engine.search(u64(std::max(2, config.sims + config.zero)), r);
             total.playouts += r.playouts, total.depthSum += r.depthSum, total.valued += r.valued, total.cuts += r.cuts;
             total.deepest = std::max(total.deepest, r.deepest);
             u64 sum = 0;
@@ -173,7 +178,7 @@ std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937
             {
                 // As Lc0, not a move clearly worse than the best nor one hardly searched, whose value says little.
                 const auto fair = [&](const Engine::RootMove& m) {
-                    return m.visits && m.visits * 10 >= best.visits && m.q >= best.q - Blunder;
+                    return m.visits && (config.zero || (m.visits * 10 >= best.visits && m.q >= best.q - Blunder));
                 };
                 u64 fairSum = 0;
                 for (const auto& m : r.moves)
@@ -185,7 +190,7 @@ std::vector<u16> play(Engine& engine, const SelfPlayConfig& config, std::mt19937
                         if (pick < m.visits) { move = m.move; break; }
                         pick -= m.visits;
                     }
-                if (move != best.move)
+                if (move != best.move && !config.zero)
                     promised = best.q, mover = pos.side_to_move();
             }
             out.insert(out.end(), {0xFFF4, u16(r.moves.size())});

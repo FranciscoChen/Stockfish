@@ -49,7 +49,16 @@ template<int K> inline void pack(const Bitboard (&planes)[K],u8* codes) {
 struct alignas(32) Army {
     i16 x[2*N];
     template<int Sign> void change(const i8* delta) {
+        static_assert(Sign==1 || Sign==-1);
+#if TRIAL_SIMD
+        static_assert(2*N%16==0);
+        for(int k=0;k<2*N;k+=16) {
+            const auto v=read32(x+k), w=_mm256_cvtepi8_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(delta+k)));
+            write32(x+k,Sign==1 ? _mm256_add_epi16(v,w) : _mm256_sub_epi16(v,w));
+        }
+#else
         for(int k=0;k<2*N;++k) x[k]+=Sign*delta[k];
+#endif
     }
 };
 
@@ -87,6 +96,10 @@ struct ValueWeights {
     // two bits of the line index locate blockers on each king's rays.
     Row control[64*64], line[256];
     Row site[(12+4+16)*64];
+    // A directed contact keeps the individual attacker's piece and square.
+    // The second bank is used when that piece is itself under attack.
+    // Targets share the existing site embeddings, including pawn status.
+    Row source[2*12*64];
     struct Stage {
         Dense<Products> first;
         Dense<Width> deep[3];
@@ -107,6 +120,8 @@ struct ValueWeights {
             rng.fill(s.out,-32,32);
             s.bias=rng(-1500,1500);
         }
+        // Keep every original random weight identical for matched replays.
+        rng.rows(source,-4,4);
     }
 
     // Only recalculate pawn links when the pawn bitboards change. A pawn
@@ -141,23 +156,26 @@ struct ValueWeights {
             }
         }
     }
+    // prev may be any position's state, d itself included; null: from nothing.
     void advance(State& d,const State* prev,const Position& p) const {
+        const Bitboard was[]={prev?prev->pieces[0][PAWN]:0,prev?prev->pieces[1][PAWN]:0};
         for(int c:{0,1}) {
             Army& a=d.army[c];
-            if (prev) a=prev->army[c];
-            else a={};
+            if (!prev) a={};
+            else if (prev!=&d) a=prev->army[c];
             for(int t=PAWN;t<=KING;++t) {
                 const auto before=prev?prev->pieces[c][t]:0;
                 const auto after=d.pieces[c][t]=p.pieces(Color(c),PieceType(t));
                 if (before==after) continue;
-                auto row=[&](int q){return piece[(t-1)*64+(q^(56*c))];};
+                const auto row=[&](int q)->const i8* {return piece[(t-1)*64+(q^(56*c))];};
                 for(auto b=before&~after;b;) a.change<-1>(row(pop_lsb(b)));
                 for(auto b=after&~before;b;) a.change<1>(row(pop_lsb(b)));
             }
         }
         const auto wp=d.pieces[0][PAWN],bp=d.pieces[1][PAWN];
-        if (prev && wp==prev->pieces[0][PAWN] && bp==prev->pieces[1][PAWN])
-            d.pawns=prev->pawns;
+        if (prev && wp==was[0] && bp==was[1]) {
+            if (prev!=&d) d.pawns=prev->pawns;
+        }
         else pawns(d.pawns,wp,bp);
     }
 
@@ -232,8 +250,8 @@ struct ValueWeights {
 
     // Sum channel-wise products before pooling locations. A rook attack and
     // a defender on the same square can interact before either reaches the
-    // board vector. The largest possible lane sum is 64 * 15 * (8+8).
-    void local(const Position& p,const State& s,const Context& ctx,Bitboard targets,Sum& f) const {
+    // board vector. The largest possible lane sum is 64 * 31 * (8+8).
+    void local(const Position& p,const State& s,const Context& ctx,Bitboard targets,Sum& f, uint16_t* sites) const {
         const int us=p.side_to_move();
         Sum total{};
         while(targets) {
@@ -247,7 +265,9 @@ struct ValueWeights {
                 if (type_of(pc)==PAWN && (s.pawns.open[color_of(pc)]&q))
                     k=12+side*2+bool(s.pawns.passed[color_of(pc)]&q);
             }
-            const auto& u=site[k*64+(int(q)^(us*56))];
+            const int index=k*64+(int(q)^(us*56));
+            sites[q]=uint16_t(index);
+            const auto& u=site[index];
             const auto& v=control[ctx.direct[0][q]+64*ctx.direct[1][q]];
             const auto& w=line[ctx.through[q]];
             for(int i=0;i<Width;++i) total.x[i]+=u.w[i]*(v.w[i]+w.w[i]);
@@ -255,17 +275,34 @@ struct ValueWeights {
         for(int i=0;i<Width;++i) f.x[i]+=total.x[i]>>4;
     }
 
-    void other(const Position& p,const State& s,const Context& ctx,Sum& f) const {
+    void other(const Position& p,const State& s,const Context& ctx,Sum& f,const uint16_t* sites) const {
+        // At most eight occupied targets per man (a slider stops at the
+        // first occupied square per ray). 32*8*4*31 fits int16. Pool the
+        // two branches separately so their individual rounding is stable.
+        const auto occupied=p.pieces();
+        Sum links{};
         const auto us=p.side_to_move();
         const int flip=56*us;
         for(int side:{0,1}) {
             const Color c=Color(us^side);
             const auto good=~(p.pieces(c)|ctx.all[1-side]);
-            for(int t=KNIGHT;t<=KING;++t)
+            for(int t=PAWN;t<=KING;++t)
                 for(auto b=s.pieces[c][t];b;) {
-                    Square q=pop_lsb(b);
-                    int n=popcount(ctx.moves[q]&good);
-                    f.add(room[(side*75+roomStart[t]+n)*64+(int(q)^flip)]);
+                    const Square q=pop_lsb(b);
+                    const int from=int(q)^flip;
+                    const Bitboard attacks=ctx.moves[q];
+                    if (t!=PAWN) {
+                        const int n=popcount(attacks&good);
+                        f.add(room[(side*75+roomStart[t]+n)*64+from]);
+                    }
+                    auto targets=attacks&occupied;
+                    if (!targets) continue;
+                    const int exposed=bool(ctx.all[1-side]&q);
+                    const auto& src=source[64*(12*exposed+6*side+t-1)+from];
+                    do {
+                        const auto& dst=site[sites[pop_lsb(targets)]];
+                        for(int i=0;i<Width;++i) links.x[i]+=src.w[i]*dst.w[i];
+                    } while(targets);
                 }
             const int king=int(p.square<KING>(~c))^(56*c);
             for (auto b=s.pawns.passed[c];b;) {
@@ -274,6 +311,7 @@ struct ValueWeights {
                 f.add(runner[(side*48+q-8)*8+distance]);
             }
         }
+        for(int i=0;i<Width;++i) f.x[i]+=links.x[i]>>4;
         constexpr Bitboard dark=0xaa55aa55aa55aa55ULL;
         const auto counts=[&](int i,PieceType t,Bitboard area) {
             int a=std::min(10,popcount(s.pieces[us][t]&area));
@@ -294,8 +332,9 @@ struct ValueWeights {
     int evaluate(const State& s,const Position& p,Context& ctx) const {
         Sum facts=s.pawns.links[p.side_to_move()];
         auto targets=map(p,s,ctx,facts);
-        local(p,s,ctx,targets,facts);
-        other(p,s,ctx,facts);
+        uint16_t sites[64]; // local fills every occupied square, the only entries other reads
+        local(p,s,ctx,targets,facts,sites);
+        other(p,s,ctx,facts,sites);
         cross(s,p.side_to_move(),ctx.products);
         const auto& phase=stage[(popcount(p.pieces())-1)/4];
         phase.first.forward<true>(ctx.products,ctx.h,&facts);

@@ -17,6 +17,8 @@ struct Param {
     X(CPuctBase, 15554, 1, 1000000) \
     X(CPuctFactor, 3544, 0, 20000)      /* x1000 */ \
     X(FpuReduction, 85, 0, 2000)       /* x1000 */ \
+    X(FpuZero, 0, 0, 2)                /* an unvisited move is 1: a draw (AlphaGo Zero), 2: lost (AlphaZero, whose values go from 0 to 1) */ \
+    X(Proofs, 1, 0, 1)                 /* 0: finished games are only values and only threefold is a repetition, as in AlphaZero */ \
     X(PolicyTemp, 119, 10, 500)         /* x100 */ \
     X(BookTemp, 177, 10, 500)           /* x100 */ \
     X(PolicyBookPlies, 16, 0, 1000)     /* deepest game ply looked up */ \

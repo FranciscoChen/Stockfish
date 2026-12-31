@@ -11,7 +11,7 @@
 #include <cstdlib>
 #include <vector>
 
-#include "astra/policy.h"
+#include "astra/file.h"
 #include "position.h"
 #include "types.h"
 
@@ -23,10 +23,10 @@ struct WDL {
     float q() const { return w - l; }
 };
 
-// Value and policy, always loaded together: the policy reads the value's layers.
+// Value and policy, always loaded together.
 struct Nets {
-    trial::ValueWeights  value;
-    trial::PolicyWeights policy;
+    pivot::ValueWeights  value;
+    pivot::PolicyWeights policy;
 };
 // The networks in use: the embedded ones, or a file's (UCI Nets). False, changing
 // nothing, if the file is unusable. A game keeps the networks it began with
@@ -45,27 +45,17 @@ inline bool insufficient_material(const Position& pos) {
     return !pos.pieces(KNIGHT) && (!(bishops & dark) || !(bishops & ~dark));
 }
 
-// One per search thread. Moves go through do_move/undo_move; the armies follow
-// the board from the nearest ready ply when a value is first asked for.
+// One per search thread. The network's sums go straight from one valued
+// position to the next, across undos and changes of branch: moves cost it nothing.
 class Leaf {
    public:
-    Leaf();
-
     void reset(const Nets* n) {
         if (n != weights) std::fill(seen.begin(), seen.end(), Seen{});
         weights = n;
-        depth   = 0;
-        ready[depth] = 0;
+        ready   = false;  // the networks may have changed in place
     }
-    void do_move(Position& pos, Move m) {
-        pos.do_move(m);
-        ++depth;
-        ready[depth] = 0;
-    }
-    void undo_move(Position& pos, Move m) {
-        pos.undo_move(m);
-        --depth;
-    }
+    void do_move(Position& pos, Move m) { pos.do_move(m); }
+    void undo_move(Position& pos, Move m) { pos.undo_move(m); }
 
     // The policy's score of each move, in units of 1 / PolicyUnit.
     static constexpr float ValueUnit = 8192, PolicyUnit = 2048;
@@ -92,13 +82,12 @@ class Leaf {
     WDL  value(const Position& pos);
     int  think(const Position& pos);  // the value network; leaves its layers and maps in context
 
-    std::vector<trial::State> states;  // by depth below the search root
-    std::vector<char>         ready;
-    trial::Context            context;
+    pivot::State   state;  // of the last position valued
+    bool           ready = false;
+    pivot::Context context;
     struct Seen { u64 key = 0; WDL value; };
     static constexpr usize Seens = 16384;
-    std::vector<Seen> seen;
-    int               depth   = 0;
+    std::vector<Seen> seen = std::vector<Seen>(Seens);
     const Nets*       weights = nullptr;
 };
 

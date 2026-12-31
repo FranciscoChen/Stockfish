@@ -236,6 +236,9 @@ void Engine::go(const Limits& l) {
     if (ponderMove)
         game.undo_move(ponderMove);
     move_tree_to(gameLine.size() - bool(ponderMove));
+    // Selfplay keeps the tree: the moves not played go before it is full, which would cost a simulation.
+    if (silent && tree.permille() > 500)
+        tree.prune(1), treeLine = rootLine;
     if (silent)
         run();  // selfplay: its many short searches stay on the caller's thread
     else
@@ -267,9 +270,9 @@ void Engine::run() {
             rootFilter.push_back(m);
     if (!limits.ponder && tbCardinality >= game.count<ALL_PIECES>() && !game.can_castle(ANY_CASTLING))
     {
-        Search::RootMoves rootMoves;
-        for (Move m : rootFilter.empty() ? std::vector<Move>(legal.begin(), legal.end()) : rootFilter)
-            rootMoves.emplace_back(m);
+        Search::RootMoves rootMoves = rootFilter.empty()
+                                      ? Search::RootMoves(legal.begin(), legal.end())
+                                      : Search::RootMoves(rootFilter.begin(), rootFilter.end());
         const auto config = Tablebases::rank_root_moves(tbOptions, game, rootMoves, true);
         if (config.rootInTB)
         {
@@ -285,6 +288,10 @@ void Engine::run() {
         || (tree.root().state != EXPANDED && tree.root().proven != UNPROVEN))
         clear_tree();
     instantMove = legal.size() == 1 ? *legal.begin() : rootFilter.size() == 1 ? rootFilter[0] : Move::none();
+
+    // Selfplay: the tables left one best move, so its share of any search is all of it.
+    if (silent && rootFilter.size() == 1)
+        limits.nodes = 2;
 
     // Time budget.
     const Color us = game.side_to_move();
@@ -541,9 +548,12 @@ void Engine::work(Worker& w) {
 
         float x, d;
         evaluate_leaf(w, x, d);
-        if (w.path.back()->proven != UNPROVEN)
+        if (w.path.back()->proven != UNPROVEN && param(Proofs))
             prove_path(w);
-        backup(w, x, d);
+        if (threadCount == 1)
+            backup<false>(w, x, d);
+        else
+            backup<true>(w, x, d);
         w.depthSum += w.moves.size(), w.deepest = std::max(w.deepest, int(w.moves.size()));
 
         if (nodes_done() || (!open_ended() && settled()))
@@ -551,13 +561,16 @@ void Engine::work(Worker& w) {
     }
 }
 
-// Walks from the root to a leaf, marking the path in flight. Returns false on
-// a collision with another thread's unfinished expansion.
+// Shared searches reserve each visit here. Only a failed descent cancels
+// the reservation. Completing a visit only advances n.
+// With a single worker there are no other visits in flight to account for.
 bool Engine::select(Worker& w) {
+    const bool shared = threadCount > 1;
     w.path.clear();
     w.moves.clear();
     Node* node = &tree.root();
-    node->inFlight.fetch_add(1, std::memory_order_relaxed);
+    if (shared)
+        node->started.fetch_add(1, std::memory_order_relaxed);
     w.path.push_back(node);
 
     for (;;)
@@ -577,9 +590,10 @@ bool Engine::select(Worker& w) {
         // PUCT with first-play urgency reduced by the policy mass already visited.
         Edge*       edges   = tree.edges(*node);
         const u32   n       = node->n.load(std::memory_order_relaxed);
-        const u32   visits  = std::max<u32>(1, n + node->inFlight.load(std::memory_order_relaxed) - 1);
+        const u32   prev    = shared ? node->started.load(std::memory_order_relaxed) - 1 : n;
+        const u32   visits  = std::max<u32>(1, prev);
         const float base    = float(param(CPuctBase));
-        const float cpuct   = paramf(CPuct, 1000) + paramf(CPuctFactor, 1000) * std::log((n + base) / base);
+        const float cpuct   = paramf(CPuct, 1000) + paramf(CPuctFactor, 1000) * std::log((n + base + 1) / base);
         const float puct    = cpuct * std::sqrt(float(visits));
         // One pass over the children, each read once. A child without visits
         // is valued at the first-play urgency, which needs the policy mass
@@ -599,22 +613,22 @@ bool Engine::select(Worker& w) {
             }
             const Node& child  = tree.node(c);
             const u8    proven = child.proven.load(std::memory_order_relaxed);
-            if (proven == PROVEN_WIN && !atRoot)
+            if (proven == PROVEN_WIN && !atRoot && param(Proofs))
             {
                 win = end;
                 break;
             }
-            const u32 cn = child.n.load(std::memory_order_relaxed);
-            const u32 cf = child.inFlight.load(std::memory_order_relaxed);
+            const u32 cn    = child.n.load(std::memory_order_relaxed);
+            const u32 total = shared ? child.started.load(std::memory_order_relaxed) : cn;
             if (cn)
                 visited += prior;
-            const float u = puct * prior / (1 + cn + cf);
+            const float u = puct * prior / (1 + total);
             if (cn || proven)
                 score[end] = child.q() + u;
             else
                 score[end] = u, pending[np++] = end;
         }
-        const float fpu = -node->q() - paramf(FpuReduction, 1000) * std::sqrt(visited);
+        const float fpu = param(FpuZero) ? 1 - param(FpuZero) : -node->q() - paramf(FpuReduction, 1000) * std::sqrt(visited);
         for (int k = 0; k < np; ++k)
             score[pending[k]] = fpu + score[pending[k]];
 
@@ -644,13 +658,15 @@ bool Engine::select(Worker& w) {
             child = edge.child.compare_exchange_strong(child, fresh) ? fresh : child;
         }
         node = &tree.node(child);
-        node->inFlight.fetch_add(1, std::memory_order_relaxed);
+        if (shared)
+            node->started.fetch_add(1, std::memory_order_relaxed);
         w.path.push_back(node);
         w.moves.push_back(edge.move);
     }
 
-    for (Node* p : w.path)
-        p->inFlight.fetch_sub(1, std::memory_order_relaxed);
+    if (shared)
+        for (Node* p : w.path)
+            p->started.fetch_sub(1, std::memory_order_relaxed);
     return false;
 }
 
@@ -685,7 +701,7 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
         return;
     }
 
-    if (ply > 0 && pos.is_draw(ply))
+    if (ply > 0 && pos.is_draw(param(Proofs) ? ply : 0))
         return prove(PROVEN_DRAW, true);
     if (ply > 0 && insufficient_material(pos))
         return prove(PROVEN_DRAW, false);
@@ -699,7 +715,7 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
         && !pos.can_castle(ANY_CASTLING))
     {
         Tablebases::ProbeState state;
-        const int wdl = Tablebases::probe_wdl(pos, &state);
+        const int wdl = Tablebases::probe_wdl(pos, &state, list, count);
         if (state != Tablebases::FAIL)
         {
             ++tbHits;
@@ -779,7 +795,7 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
     }
     Node& next = tree.node(child);
     next.state.store(EXPANDING, std::memory_order_relaxed);
-    next.inFlight.store(1, std::memory_order_relaxed);
+    next.started.store(1, std::memory_order_relaxed);
     edges[0].child.store(child, std::memory_order_relaxed);
     leaf.numEdges = u8(count);
     leaf.state.store(EXPANDED, std::memory_order_release);
@@ -795,6 +811,7 @@ void Engine::evaluate_leaf(Worker& w, float& x, float& d) {
 // one winning reply proves a loss for the mover, all children proven gives the best.
 // The mate is the shortest winning reply's, or the longest defence's.
 void Engine::prove_path(Worker& w) {
+    const bool shared = threadCount > 1;
     for (int i = int(w.path.size()) - 2; i >= 0; --i)
     {
         Node& p = *w.path[i];
@@ -803,14 +820,27 @@ void Engine::prove_path(Worker& w) {
         if (p.state != EXPANDED)
             return;
         Edge* edges = tree.edges(p);
+        // With one worker, selection below the root takes a winning child if any.
+        // So without a win only a proof of every move is left, which a missing
+        // last child or an unproven one rules out. The root is searched on after a win.
+        const bool needAll = !shared && i && w.path[i + 1]->proven != PROVEN_WIN;
+        if (needAll && !edges[p.numEdges - 1].child)
+            return;
         int   best  = -2, mate = 0;
         bool  all = true, pathDependent = false, won = false;
         for (int k = 0; k < p.numEdges; ++k)
         {
             const u32 c = edges[k].child;
-            const u8  r = c ? tree.node(c).proven.load() : u8(UNPROVEN);
+            if (!c)  // children fill a prefix, even with multiple workers
+            {
+                all = false;
+                break;
+            }
+            const u8 r = tree.node(c).proven;
             if (r == UNPROVEN)
             {
+                if (needAll)
+                    return;
                 all = false;
                 continue;
             }
@@ -836,11 +866,32 @@ void Engine::prove_path(Worker& w) {
     }
 }
 
+// One worker is the sole writer, but the coordinator can still read statistics.
+// Shared searches counted the visit on descent. A single worker records it
+// here so the same tree can later be searched with more threads.
+template<bool Shared>
 void Engine::backup(Worker& w, float x, float d) {
-    for (int i = int(w.path.size()) - 1; i >= 0; --i, x = -x)
+    int i = int(w.path.size()) - 1;
+    if constexpr (!Shared)
+    {
+        Node& leaf = *w.path[i];
+        if (!leaf.n.load(std::memory_order_relaxed))
+        {
+            // evaluate_leaf already returns the exact value of a proven leaf.
+            // Adding zero preserves the sign of zero from the running mean.
+            leaf.wl.store(0.0 + x, std::memory_order_relaxed);
+            leaf.d.store(0.0f + d, std::memory_order_relaxed);
+            leaf.started.store(1, std::memory_order_relaxed);
+            leaf.n.store(1, std::memory_order_release);
+            --i;
+            x = -x;
+        }
+    }
+    for (; i >= 0; --i, x = -x)
     {
         Node& n = *w.path[i];
-        lock(n);
+        if constexpr (Shared)
+            lock(n);
         // The last child needed to prove a draw may itself be a losing move.
         // Above a solved node back up the proof, as the selfplay worker does.
         if (const u8 p = n.proven.load(std::memory_order_relaxed))
@@ -850,9 +901,11 @@ void Engine::backup(Worker& w, float x, float d) {
         const float  dr     = n.d.load(std::memory_order_relaxed);
         n.wl.store(wl + (x - wl) / visits, std::memory_order_relaxed);
         n.d.store(dr + (d - dr) / visits, std::memory_order_relaxed);
+        if constexpr (!Shared)
+            n.started.store(visits, std::memory_order_relaxed);
         n.n.store(visits, std::memory_order_release);
-        n.inFlight.fetch_sub(1, std::memory_order_relaxed);
-        unlock(n);
+        if constexpr (Shared)
+            unlock(n);
     }
 }
 
@@ -862,7 +915,7 @@ u32 Engine::best_child(Node& node) {
     u32   best = 0;
     auto  rank = [&](u32 c) {
         const Node& n = tree.node(c);
-        const int   p = n.proven == PROVEN_WIN ? 2 : n.proven == PROVEN_LOSS ? 0 : 1;
+        const int   p = !param(Proofs) ? 1 : n.proven == PROVEN_WIN ? 2 : n.proven == PROVEN_LOSS ? 0 : 1;
         return std::make_tuple(p, p == 2 ? 255 - n.mate : p == 0 ? int(n.mate) : 0, n.n.load(), n.q());
     };
     Edge* edges = tree.edges(node);
