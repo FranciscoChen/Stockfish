@@ -874,7 +874,7 @@ bool Position::gives_check(Move m) const {
 // to a StateInfo object. The move is assumed to be legal.
 // If a pointer to the shared histories is passed, their entries for the
 // new position will be prefetched.
-void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* history) {
+void Position::do_move_impl(Move m, bool givesCheck, Dirties* dirties, const SharedHistories* history) {
 
     assert(m.is_ok());
 
@@ -894,12 +894,15 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
     ++st->rule50;
     st->repWindow = std::min(st->repWindow + 1, MAX_HIST - 1);
 
-    auto& dpps = dirties.dirtyPawnPairs;
-    auto& dts  = dirties.dirtyThreats;
-    auto& dp   = dirties.dirtyPiece;
-
-    dpps.before[WHITE] = pieces(WHITE, PAWN);
-    dpps.before[BLACK] = pieces(BLACK, PAWN);
+    // Only the NNUE evaluator consumes the threat and pawn-pair deltas.
+    DirtyPiece scratch;
+    auto&      dp  = dirties ? dirties->dirtyPiece : scratch;
+    auto*      dts = dirties ? &dirties->dirtyThreats : nullptr;
+    if (dirties)
+    {
+        dirties->dirtyPawnPairs.before[WHITE] = pieces(WHITE, PAWN);
+        dirties->dirtyPawnPairs.before[BLACK] = pieces(BLACK, PAWN);
+    }
 
     Color  us       = sideToMove;
     Color  them     = ~us;
@@ -923,7 +926,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
         assert(captured == make_piece(us, ROOK));
 
         Square rfrom, rto;
-        do_castling<true>(us, from, to, rfrom, rto, &dts, &dp);
+        do_castling<true>(us, from, to, rfrom, rto, dts, &dp);
 
         k ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
         st->nonPawnKey[us] ^= Zobrist::psq[captured][rfrom] ^ Zobrist::psq[captured][rto];
@@ -948,7 +951,7 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
                 assert(piece_on(capsq) == make_piece(them, PAWN));
 
                 // Update board and piece lists in ep case, normal captures are updated later
-                remove_piece(capsq, &dts);
+                remove_piece(capsq, dts);
             }
 
             st->pawnKey ^= Zobrist::psq[captured][capsq];
@@ -1083,15 +1086,15 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
 
         if (captured && m.type_of() != EN_PASSANT)
         {
-            remove_piece(from, &dts);
-            swap_piece(to, toPc, &dts);
+            remove_piece(from, dts);
+            swap_piece(to, toPc, dts);
         }
         else if (pc == toPc)
-            move_piece(from, to, &dts);
+            move_piece(from, to, dts);
         else
         {
-            remove_piece(from, &dts);
-            put_piece(toPc, to, &dts);
+            remove_piece(from, dts);
+            put_piece(toPc, to, dts);
         }
     }
 
@@ -1122,8 +1125,11 @@ void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHi
 
     assert(pos_is_ok());
 
-    dpps.after[WHITE] = pieces(WHITE, PAWN);
-    dpps.after[BLACK] = pieces(BLACK, PAWN);
+    if (dirties)
+    {
+        dirties->dirtyPawnPairs.after[WHITE] = pieces(WHITE, PAWN);
+        dirties->dirtyPawnPairs.after[BLACK] = pieces(BLACK, PAWN);
+    }
 
     assert(dp.pc != NO_PIECE);
     assert(!(bool(captured) || m.type_of() == CASTLING) ^ (dp.remove_sq != SQ_NONE));

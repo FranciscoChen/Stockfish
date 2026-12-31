@@ -142,6 +142,7 @@ class Position {
     bool see_ge(Move m, int threshold = 0) const;
 
     // Accessing hash keys
+    const auto& piece_placement() const { return st->piecePlacement; }
     Key key() const;
     Key prefetch_key(Move m) const;
     Key material_key() const;
@@ -175,6 +176,8 @@ class Position {
     void swap_piece(Square s, Piece pc, DirtyThreats* const dts = nullptr);
 
    private:
+    void do_move_impl(Move m, bool givesCheck, Dirties* dirties, const SharedHistories* history);
+
     // Initialization helpers (used while setting up a position)
     void set_castling_right(Color c, Square rfrom);
     Key  compute_material_key() const;
@@ -213,7 +216,6 @@ class Position {
     int        gamePly;
     Color      sideToMove;
     bool       chess960;
-    Dirties    scratchDirties;
     u16        stateIdx;
     StateInfo* st;
     StateInfo  stateInfos[MAX_HIST];
@@ -431,8 +433,11 @@ inline void Position::swap_piece(Square s, Piece pc, DirtyThreats* const dts) {
 }
 
 inline void Position::do_move(Move m) {
-    new (&scratchDirties.dirtyThreats) DirtyThreats;
-    do_move(m, gives_check(m), scratchDirties);
+    do_move_impl(m, gives_check(m), nullptr, nullptr);
+}
+
+inline void Position::do_move(Move m, bool givesCheck, Dirties& dirties, const SharedHistories* history) {
+    do_move_impl(m, givesCheck, &dirties, history);
 }
 
 }  // namespace Stockfish

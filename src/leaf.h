@@ -4,9 +4,9 @@
 #ifndef LEAF_H_INCLUDED
 #define LEAF_H_INCLUDED
 
+#include <array>
 #include <memory>
 #include <string>
-#include <vector>
 
 #include "nnue/network.h"
 #include "nnue/nnue_accumulator.h"
@@ -43,28 +43,23 @@ inline bool insufficient_material(const Position& pos) {
     return !pos.pieces(KNIGHT) && (!(bishops & dark) || !(bishops & ~dark));
 }
 
-// One per search thread. Moves go through do_move/undo_move so the NNUE
-// accumulators, or the pair's states, follow the board incrementally: a
-// playout only updates the plies where its path differs from the previous one.
+// Only NNUE tracks each move. Astra updates directly between evaluated
+// positions, including across undos and changes of branch.
 class Leaf {
    public:
-    explicit Leaf(const Eval::NNUE::Network& network);
+    explicit Leaf(const Eval::NNUE::Network& net) : network(net) {}
 
-    void reset(const Position& pos) {
-        accumulators->reset();
-        weights = astra();
-        depth   = 0;
-        set_board(0, pos);
-    }
+    void reset(const Position&);
     void do_move(Position& pos, Move m) {
-        Dirties& dirties = accumulators->push(pos);
-        pos.do_move(m, pos.gives_check(m), dirties);
-        set_board(++depth, pos);
+        if (weights)
+            pos.do_move(m);
+        else
+            pos.do_move(m, pos.gives_check(m), accumulators->push(pos));
     }
     void undo_move(Position& pos, Move m) {
         pos.undo_move(m);
-        accumulators->pop();
-        --depth;
+        if (!weights)
+            accumulators->pop();
     }
 
     // Quiescence value of pos for the side to move; ply is the distance from
@@ -78,21 +73,31 @@ class Leaf {
 
     u64 qnodes = 0;
 
+    // Captures into tables of up to tbCardinality men are valued exactly, as the
+    // tree's nodes are; without rule50, wins beyond the 50-move rule count as wins.
+    int  tbCardinality = 0;
+    bool rule50        = true;
+
    private:
     Value qsearch(Position& pos, Value alpha, Value beta, int ply, int qply);
     WDL   qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply);
     WDL   pair_value(const Position& pos);
-    void  set_board(int i, const Position& pos);
 
-    // The pair's boards and states by depth below the search root; a state
-    // is computed when first needed, from the deepest ready one above it.
-    std::vector<Net::Board>          boards;
-    std::vector<astra63::PairState>  states;
-    std::vector<char>                ready;
-    int                              depth   = 0;
-    const AstraWeights*              weights = nullptr;
+    // Static Astra values, independent of quiescence bounds and history.
+    // The full board, turn and clock disambiguate collisions in the index.
+    struct Entry {
+        std::array<u8, 32> pieces;
+        WDL                value;
+        int                turnClock;
+    };
+    static constexpr int Entries = 2048;
 
-    const Eval::NNUE::Network&                   network;
+    std::unique_ptr<Entry[]> values;
+    Net::Board               previous;
+    astra63::PairState       state;
+    const AstraWeights*      weights = nullptr;
+
+    const Eval::NNUE::Network&                     network;
     std::unique_ptr<Eval::NNUE::AccumulatorStack>  accumulators;
     std::unique_ptr<Eval::NNUE::AccumulatorCaches> caches;
 };

@@ -4,6 +4,9 @@
 #include "crossed.h"
 #include <cstring>
 #include <type_traits>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace crossed {
 constexpr int Material = 16, N = H-Material;
@@ -69,8 +72,20 @@ template<int Rows> struct FoldedTable {
 
     template<int Sign>
     void change(SmallState& s, int side, int type, int square) const {
+        static_assert(Sign == 1 || Sign == -1);
         auto& row = piece[type*64+(square^(side*56))];
+#if defined(__AVX2__)
+        static_assert(2*N % 16 == 0);
+        for (int j = 0; j < 2*N; j += 16) {
+            auto* p = reinterpret_cast<__m256i*>(s.army[side] + j);
+            const auto v = _mm256_loadu_si256(p);
+            const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + j));
+            const auto delta = _mm256_cvtepi8_epi16(bytes);
+            _mm256_storeu_si256(p, Sign == 1 ? _mm256_add_epi16(v,delta) : _mm256_sub_epi16(v,delta));
+        }
+#else
         for (int j = 0; j < 2*N; ++j) s.army[side][j] += Sign*row[j];
+#endif
         s.material[side] += Sign*Cost[type];
     }
 

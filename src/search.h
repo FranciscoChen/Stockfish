@@ -63,6 +63,7 @@ class Engine {
     void work(Worker& w);
     bool select(Worker& w);
     void evaluate_leaf(Worker& w, float& x, float& d);
+    template<bool Shared>
     void backup(Worker& w, float x, float d);
     void prove_path(Worker& w);
     void report();

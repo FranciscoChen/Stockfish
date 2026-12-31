@@ -12,6 +12,7 @@
 #include "astra/pair_weights.h"
 #include "movegen.h"
 #include "params.h"
+#include "syzygy/tbprobe.h"
 #include "uci.h"
 
 namespace Stockfish {
@@ -68,37 +69,56 @@ const AstraWeights* astra() {
     return selected();
 }
 
-Leaf::Leaf(const Eval::NNUE::Network& net) :
-    boards(MAX_PLY + 2),
-    states(MAX_PLY + 2),
-    ready(MAX_PLY + 2),
-    network(net),
-    accumulators(std::make_unique<Eval::NNUE::AccumulatorStack>()),
-    caches(std::make_unique<Eval::NNUE::AccumulatorCaches>(net)) {}
+void Leaf::reset(const Position&) {
+    weights = astra();
+    if (weights)
+    {
+        // The selected pair may have changed between searches.
+        if (!values)
+        {
+            accumulators.reset();
+            caches.reset();
+            values = std::make_unique<Entry[]>(Entries);
+        }
+        else
+            std::fill_n(values.get(), Entries, Entry{});
+        previous = {};
+        state    = {};
+        return;
+    }
+    if (!accumulators)
+    {
+        values.reset();
+        accumulators = std::make_unique<Eval::NNUE::AccumulatorStack>();
+        caches       = std::make_unique<Eval::NNUE::AccumulatorCaches>(network);
+    }
+    accumulators->reset();
+}
 
-void Leaf::set_board(int i, const Position& pos) {
-    Net::Board& b = boards[i];
+// Only evaluated positions need an Astra board. The two integer sums depend
+// solely on piece placement, so we can advance directly between any two cache
+// misses, including across captures, promotions and changes of branch.
+WDL Leaf::pair_value(const Position& pos) {
+    // A zero turnClock denotes an empty slot. The key only selects a slot.
+    Entry&    entry     = values[pos.key() & (Entries - 1)];
+    const int turnClock = 1 + 2 * pos.rule50_count() + pos.side_to_move();
+    if (entry.turnClock == turnClock && entry.pieces == pos.piece_placement())
+        return entry.value;
+
+    Net::Board b;
     b.stm    = pos.side_to_move();
     b.rule50 = std::min(pos.rule50_count(), 127);
     b.occ    = pos.pieces();
     for (Color c : {WHITE, BLACK})
         for (PieceType t = PAWN; t <= KING; ++t)
             b.by[c][t] = pos.pieces(c, t);
-    ready[i] = 0;
-}
 
-// The pair's win/draw/loss for the side to move at the current depth.
-WDL Leaf::pair_value(const Position&) {
     const astra63::Pair pair = weights->pair();
-    int j = depth;
-    while (j >= 0 && !ready[j])
-        --j;
-    if (j < 0)
-        pair.rebuild(states[0], boards[0]), ready[0] = 1, j = 0;
-    for (int i = j + 1; i <= depth; ++i)
-        pair.advance(states[i], states[i - 1], boards[i - 1], boards[i]), ready[i] = 1;
-    const auto v = pair.eval(boards[depth], states[depth]).wdl(astra63::Split);
-    return {v.win, v.draw, v.loss};
+    pair.advance(state, state, previous, b);
+    previous = b;
+    const auto v = pair.eval(b, state).wdl(astra63::Split);
+    entry = {pos.piece_placement(), {v.win, v.draw, v.loss}, turnClock};
+    return entry.value;
 }
 
 // The WDL model is calibrated near equality, where centipawns are not, and
@@ -211,6 +231,19 @@ WDL Leaf::qsearch_pair(Position& pos, float alpha, float beta, int ply, int qply
         return {0, 1, 0};
     if (pos.rule50_count() >= 100)
         return inCheck && !MoveList<EVASIONS>(pos).size() ? WDL{0, 0, 1} : WDL{0, 1, 0};
+    if (qply && tbCardinality >= popcount(pos.pieces()) && !pos.rule50_count()
+        && !pos.can_castle(ANY_CASTLING))
+    {
+        if (inCheck && !MoveList<EVASIONS>(pos).size())
+            return {0, 0, 1};
+        Tablebases::ProbeState state;
+        const int wdl = Tablebases::probe_wdl(pos, &state);
+        if (state != Tablebases::FAIL)
+        {
+            const int v = rule50 ? (wdl > 1) - (wdl < -1) : (wdl > 0) - (wdl < 0);
+            return {float(v > 0), float(!v), float(v < 0)};
+        }
+    }
     if (ply >= MAX_PLY - 2 || qply >= param(QSearchPlies))
     {
         if (inCheck && !MoveList<EVASIONS>(pos).size())

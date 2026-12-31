@@ -26,6 +26,7 @@
 
 namespace Stockfish {
 class Position;
+class Move;
 
 using Depth = int;
 
@@ -71,6 +72,8 @@ extern int MaxCardinality;
 
 void     init(const std::string& paths);
 WDLScore probe_wdl(Position& pos, ProbeState* result);
+// Reuse the complete, unsorted generate<ALL> list if the caller has it.
+WDLScore probe_wdl(Position& pos, ProbeState* result, const Move* legal, int count);
 int      probe_dtz(Position& pos, ProbeState* result);
 bool     root_probe(Position&                    pos,
                     Search::RootMoves&           rootMoves,
